@@ -69,7 +69,7 @@ try {
   };
   await request("initialize", { protocolVersion: 2, client: { name: "rentgpu-smoke", version: "0.2.0" }, grammarVersions: [3, 3] });
   const catalog = await request("model/list", { providerId: "rentgpu-freehand", providerOptions: options.providerOptions });
-  assert.equal(catalog.models[0].displayName, "Qwen4 35B · RentGPU Fast");
+  assert.equal(catalog.models[0].displayName, "Qwen4 35B · Freehand");
   const opened = await request("thread/start", { threadId, cwd: root, instructionMode: "append", options });
   await request("turn/start", { threadId, providerThreadId: opened.providerThreadId, clientRequestId: "creq_abcd234567", options,
     input: [{ type: "text", text: "Return the fixture marker", mentions: [] }] });

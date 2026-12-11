@@ -122,6 +122,7 @@ export default async function plugin(bb: BbPluginApi) {
     id: "rentgpu-freehand",
     displayName: "Microsoft Freehand · RentGPU Fast",
     family: "acp",
+    icon: "./icons/freehand.svg",
     experimental_bridgeOptions: {
       acpDialect: "acp",
       acpLaunchSpec: {
@@ -137,7 +138,7 @@ export default async function plugin(bb: BbPluginApi) {
       supportsThreadArchive: false, supportsThreadRename: false, permissionModes: ["full"], reasoningLevels: ["none"],
     },
     composerActions: [],
-    models: { scope: "host", fallback: [{ id: "acp-default", displayName: "Qwen4 35B · RentGPU Fast",
+    models: { scope: "host", fallback: [{ id: "acp-default", displayName: "Qwen4 35B · Freehand",
       description: "Локальная модель на арендной GPU", isDefault: true, defaultReasoningEffort: "none", supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Настройки генерации RentGPU Fast" }] }] },
     strings: {
       signInHint: "Запустите аренду RentGPU Fast. Freehand подключается к локальному API.",
@@ -171,6 +172,7 @@ export default async function plugin(bb: BbPluginApi) {
   let balance: { rub: number; checkedAt: number } | null = null;
   let balanceUnavailable = false;
   let lastBalanceAttempt: number | null = null;
+  let unchangedBalancePolls = 0;
   let accountRequest: ReturnType<ReturnType<typeof teraferma>["account"]> | null = null;
   let lastStop: "manual" | "idle" | null = null;
   let tunnelPortNumber: number | null = null;
@@ -199,6 +201,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const store = async (value: Rental | null) => {
     await bb.storage.kv.set("managed-rental", value);
+    if (!rental && value) unchangedBalancePolls = 0;
     rental = value;
     proxy.setUnavailable(value?.stopping ? "Тераферма останавливает Qwen4." : value?.verified ? "BB восстанавливает SSH-туннель к Qwen4." : value ? "Qwen4 готовится. Статус запуска виден в панели Терафермы в BB." : "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.");
   };
@@ -224,21 +227,25 @@ export default async function plugin(bb: BbPluginApi) {
       balance = null;
       balanceUnavailable = false;
       lastBalanceAttempt = null;
+      unchangedBalancePolls = 0;
     }
     invalidToken = false;
   }
-  function readAccount() {
+  function readAccount(isBalancePoll = false) {
     if (accountRequest) return accountRequest;
     const client = api();
     lastBalanceAttempt = Date.now();
     const request = client.account().then(account => {
       if (accountRequest === request) {
+        if (balance?.rub !== account.balance_rub) unchangedBalancePolls = 0;
+        else if (isBalancePoll) unchangedBalancePolls++;
         balance = { rub: account.balance_rub, checkedAt: Date.now() };
         balanceUnavailable = false;
       }
       return account;
     }, error => {
       if (accountRequest === request) {
+        if (isBalancePoll) unchangedBalancePolls = 0;
         if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
         balanceUnavailable = true;
       }
@@ -249,8 +256,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function refreshBalance(force = false) {
     if (!token || invalidToken || abort.signal.aborted) return;
-    if (!force && lastBalanceAttempt !== null && Date.now() - lastBalanceAttempt < balanceInterval) return;
-    await readAccount().catch(() => undefined);
+    if (!force && (unchangedBalancePolls >= 2 || (lastBalanceAttempt !== null && Date.now() - lastBalanceAttempt < balanceInterval))) return;
+    await readAccount(!force && Boolean(rental || legacyId)).catch(() => undefined);
   }
   function handleError(error: unknown) {
     if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
@@ -495,8 +502,9 @@ export default async function plugin(bb: BbPluginApi) {
       setupFailure = null;
       proxy.reset();
       instance = null;
-      lastBalanceAttempt = null;
-      void refreshBalance();
+      const pendingBalance = accountRequest;
+      if (pendingBalance) void pendingBalance.catch(() => undefined).then(() => refreshBalance(true));
+      else void refreshBalance(true);
       if (retryOffer !== undefined) {
         try {
           await start({ rebuild: true, minMbps, engine }, retryOffer, previousGeneration);
@@ -651,6 +659,7 @@ export default async function plugin(bb: BbPluginApi) {
       balance = { rub: account.balance_rub, checkedAt: Date.now() };
       balanceUnavailable = false;
       lastBalanceAttempt = Date.now();
+      unchangedBalancePolls = 0;
       message = null;
       poll();
     }),
@@ -709,10 +718,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (rental?.verified) proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
       else if (rental) proxy.setUnavailable("Qwen4 готовится. Статус запуска виден в панели Терафермы в BB.");
       listening = true;
+      void refreshBalance();
       try {
         while (!signal.aborted) {
           poll();
-          void refreshBalance();
+          if (rental || legacyId) void refreshBalance();
           await sleep(3500, undefined, { signal }).catch(() => undefined);
         }
       } finally {

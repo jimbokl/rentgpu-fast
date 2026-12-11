@@ -12,7 +12,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     }
     const model = {
       // Freehand fixes the model at process launch. This ACP id skips session/set_model.
-      id: "acp-default", model: "acp-default", displayName: "Qwen4 35B · RentGPU Fast",
+      id: "acp-default", model: "acp-default", displayName: "Qwen4 35B · Freehand",
       description: "Модель текущей аренды", reasoningDiscovery: "known", supportedReasoningEfforts: [],
       defaultReasoningEffort: "none", isDefault: true,
     };

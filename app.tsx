@@ -17,7 +17,7 @@ const descriptions: Record<Status["phase"], string> = {
 };
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const balanceMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
-const clockTime = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
 const contexts = [[32768, "32K"], [65536, "64K"], [131072, "128K"], [204800, "200K"]] as const;
 const contextLabel = (value: number) => contexts.find(([limit]) => value === limit)?.[1] ?? tokens.format(value);
@@ -88,7 +88,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const inference = status?.inference;
   const gpu = status?.gpu;
   const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
-  const balanceTime = status?.balanceCheckedAt == null ? null : clockTime.format(status.balanceCheckedAt);
+  const balanceTime = status?.balanceCheckedAt == null ? null : balanceDate.format(status.balanceCheckedAt);
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Тераферма останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
   return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
@@ -99,7 +99,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceRub == null ? "—" : balanceMoney.format(status.balanceRub)}</dd>
         <dd className="mt-1 text-xs text-muted-foreground" aria-live="polite">
           {status.balanceUnavailable ? balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"
-            : balanceTime ? `Обновлено в ${balanceTime}` : "Проверяем остаток…"}
+            : balanceTime ? `Обновлено ${balanceTime}` : "Проверяем остаток…"}
         </dd>
       </dl>
       <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>

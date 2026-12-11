@@ -33,7 +33,7 @@ const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, 
 async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
-    offers: [{ ...offer }], balance: 100, accountStatus: 200, requests: [], setupStage: "ready" };
+    offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], setupStage: "ready" };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -56,7 +56,11 @@ async function fixture(t) {
     assert.equal(url.origin, "https://teraferma.io");
     state.requests.push([init?.method ?? "GET", url.pathname]);
     switch (url.pathname) {
-      case "/api/account": return Response.json({ verified: true, ssh_key_set: true, balance_rub: state.balance }, { status: state.accountStatus });
+      case "/api/account": {
+        const amount = state.balance;
+        await state.balanceGate;
+        return Response.json({ verified: true, ssh_key_set: true, balance_rub: amount }, { status: state.accountStatus });
+      }
       case "/api/offers": return Response.json({ offers: state.offers });
       case "/api/instances":
         if (init?.method !== "POST") return Response.json({ instances: state.created ? [instance()] : [] });
@@ -140,15 +144,16 @@ test("uses the draft-free transfer estimate for a cold start and stops after a l
   assert.deepEqual(state.releases, [{ id: 33, save: false }]);
 });
 
-test("refreshes the account balance while the server is off and keeps the last amount after a transient failure", async t => {
+test("checks balance once when off, refreshes on demand, and keeps the last amount after a transient failure", async t => {
   const { actions, tick } = await fixture(t);
   assert.equal(actions.status().balanceRub, 100);
   const checkedAt = actions.status().balanceCheckedAt;
   state.balance = 88.52;
-  await tick(29_999);
+  await tick(90_000);
+  await tick(90_000);
+  assert.equal(state.requests.length, 1);
   assert.equal(actions.status().balanceCheckedAt, checkedAt);
-  await tick(1000);
-  assert.equal(actions.status().balanceRub, 88.52);
+  assert.equal((await actions.refresh_balance()).balanceRub, 88.52);
   const lastGoodCheck = state.now;
   state.now += 4000;
   state.accountStatus = 503;
@@ -165,9 +170,32 @@ test("refreshes the account balance while the server is off and keeps the last a
   assert.ok(state.requests.every(([method, path]) => method === "GET" && path === "/api/account"));
 });
 
+test("pauses balance polling after two unchanged readings and resumes when a manual refresh finds a change", async t => {
+  const { actions, tick } = await fixture(t);
+  const accountChecks = () => state.requests.filter(([, path]) => path === "/api/account").length;
+  await actions.start(null);
+  const checksAtStart = accountChecks();
+  await tick(30_001);
+  assert.equal(accountChecks(), checksAtStart + 1);
+  await tick(30_001);
+  assert.equal(accountChecks(), checksAtStart + 2);
+  await tick(30_001);
+  assert.equal(accountChecks(), checksAtStart + 2);
+  assert.equal((await actions.refresh_balance()).balanceRub, 100);
+  await tick(30_001);
+  assert.equal(accountChecks(), checksAtStart + 3);
+  state.balance = 94;
+  assert.equal((await actions.refresh_balance()).balanceRub, 94);
+  state.balance = 91;
+  await tick(30_001);
+  assert.equal(accountChecks(), checksAtStart + 5);
+  assert.equal(actions.status().balanceRub, 91);
+});
+
 test("uses the selected window to launch and verify the engine, retries an unconfirmed stop", async t => {
   const { actions, tick, memory, provider } = await fixture(t);
   assert.equal(provider.id, "rentgpu-freehand");
+  assert.equal(provider.icon, "./icons/freehand.svg");
   assert.ok(provider.experimental_bridgeOptions.acpLaunchSpec.args.includes("http://127.0.0.1:18098/v1"));
   assert.deepEqual((await actions.generation(options)).generation, options);
   assert.deepEqual(memory.get("generation-options"), options);
@@ -184,6 +212,9 @@ test("uses the selected window to launch and verify the engine, retries an uncon
   assert.equal(actions.status().gpu.powerW, 190);
   assert.equal(state.accepting, true);
   assert.equal(state.startCount, 1);
+  state.balance = 96;
+  await tick(30_001);
+  assert.equal(actions.status().balanceRub, 96);
   assert.match((await actions.generation({ ...options, dflash: true })).message, /между арендами/);
   state.rejectStop = true;
   assert.equal((await actions.stop()).phase, "stopping");
@@ -194,12 +225,20 @@ test("uses the selected window to launch and verify the engine, retries an uncon
   state.rejectStop = false;
   await tick(30_000);
   assert.deepEqual(state.releases, [{ id: 33, save: false }, { id: 33, save: false }]);
+  let releaseBalance;
+  state.balanceGate = new Promise(resolve => { releaseBalance = resolve; });
+  const pendingBalance = actions.refresh_balance();
   state.providerStatus = "stopped";
   state.providerBilling = false;
   state.balance = 93;
   await tick();
   assert.equal(actions.status().phase, "off");
   assert.equal(actions.status().costRub, 5);
+  assert.equal(actions.status().balanceRub, 96);
+  state.balanceGate = null;
+  releaseBalance();
+  await pendingBalance;
+  await tick();
   assert.equal(actions.status().balanceRub, 93);
   assert.equal(memory.get("managed-rental"), null);
 });
