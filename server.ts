@@ -57,6 +57,14 @@ const rentalSchema = z.object({
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
+const preflightSchema = z.object({
+  offer: z.object({
+    id: z.number(), hourlyRub: z.number(), diskHourlyRub: z.number(), networkMbps: z.number(),
+    trafficRate: z.number(), downloadGb: z.number(), downloadRub: z.number(), firstHourRub: z.number(),
+    checkedAt: z.number(),
+  }).nullable(),
+  problem: z.string().nullable(),
+});
 const metricsSchema = z.object({ decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative(), generated_tokens: z.number().int().nonnegative() });
 const strataMetricsSchema = z.object({ requests: z.array(z.object({
   decode_ms: z.number().nonnegative(), first_engine_token_s: z.number().nonnegative(), engine_generated: z.number().int().nonnegative(),
@@ -77,6 +85,7 @@ export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
+  preflight: { input: z.null().or(rebuildSchema), output: preflightSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
   attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
   auto_stop: { input: z.boolean(), output: statusSchema },
@@ -506,13 +515,40 @@ export default async function plugin(bb: BbPluginApi) {
   };
   settings.onChange(value => { token = value.apiToken; invalidToken = false; poll(); });
 
-  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation) {
-    if (rental || legacyId) return readStatus();
+  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number) {
+    if (rental || legacyId) throw new Error("BB уже управляет арендой Терафермы.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
     const config = engineFiles[engine];
-    try { await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]); }
+    try { await Promise.all([access(key), access(piConfig), ...config.files.map(file => access(`${config.local}/${file}`))]); }
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
+    const client = api();
+    const minMbps = options?.minMbps ?? defaultMinMbps;
+    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps), client.account()]);
+    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
+    if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
+    const offers = catalog.filter(offer => offer.id !== excludedOffer);
+    if (!offers.length) throw new Error(`Свободной RTX 4090 от ${minMbps} Мбит/с до ${catalogCap} ₽/ч с указанными тарифами сейчас нет.`);
+    const costForFirstHour = (offer: (typeof offers)[number]) => offer.hourlyRub + offer.downloadRub;
+    const affordable = offers.filter(offer => costForFirstHour(offer) <= account.balance_rub);
+    affordable.sort((a, b) => Number(b.networkMbps >= defaultMinMbps) - Number(a.networkMbps >= defaultMinMbps));
+    if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
+    const best = affordable[0] ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
+    const firstHourRub = costForFirstHour(best);
+    const problem = affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${Math.ceil(firstHourRub)} ₽ на балансе.`;
+    return { client, engine, minMbps, affordable, preview: {
+      offer: { id: best.id, hourlyRub: best.hourlyRub, diskHourlyRub: best.diskHourlyRub, networkMbps: best.networkMbps,
+        trafficRate: best.trafficRate, downloadGb: initialDownloadGb, downloadRub: best.downloadRub, firstHourRub, checkedAt: Date.now() },
+      problem,
+    } };
+  }
+
+  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation) {
+    if (rental || legacyId) return readStatus();
+    const { client, engine, minMbps, affordable, preview } = await prepareStart(options, excludedOffer);
+    if (preview.problem) throw new Error(preview.problem);
+    await syncPi(model);
+    proxy.setGeneration(model);
     previousInstance = null;
     lastStop = null;
     message = null;
@@ -526,21 +562,6 @@ export default async function plugin(bb: BbPluginApi) {
     hasBeenReady = false;
     lastConnect = 0;
     lastAutoStop = 0;
-    const client = api();
-    const disk = diskGb;
-    const minMbps = options?.minMbps ?? defaultMinMbps;
-    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(disk, minMbps), client.account()]);
-    const offers = catalog.filter(offer => offer.id !== excludedOffer);
-    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
-    if (!offers.length) throw new Error(`Свободной подходящей RTX 4090 до ${catalogCap} ₽/ч сейчас нет.`);
-    if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
-    const startupCost = (offer: (typeof offers)[number]) => offer.price + (offer.traffic_rub ?? 0) * initialDownloadGb;
-    const affordable = offers.filter(offer => startupCost(offer) <= account.balance_rub);
-    affordable.sort((a, b) => Number((b.net_down ?? 0) >= 1000) - Number((a.net_down ?? 0) >= 1000));
-    if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
-    if (!affordable.length) throw new Error(`Для часа аренды и загрузки весов нужно около ${Math.ceil(Math.min(...offers.map(startupCost)))} ₽ на балансе.`);
-    await syncPi(model);
-    proxy.setGeneration(model);
     for (const offer of affordable.slice(0, 5)) {
       const pending: Rental = {
         requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model,
@@ -548,7 +569,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       await store(pending);
       try {
-        const id = await client.start(offer.id, disk, false);
+        const id = await client.start(offer.id, diskGb, false);
         await store({ ...pending, id });
         return;
       } catch (error) {
@@ -585,6 +606,13 @@ export default async function plugin(bb: BbPluginApi) {
       generation = value;
       proxy.setGeneration(value);
       message = null;
+    }),
+    preflight: options => exclusive(async () => {
+      try { return (await prepareStart(options)).preview; }
+      catch (error) {
+        if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
+        return { offer: null, problem: describe(error) };
+      }
     }),
     start: options => safely(() => start(options)),
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {

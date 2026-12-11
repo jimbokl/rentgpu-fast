@@ -14,10 +14,11 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your Teraferma account.
 2. Open **RentGPU Fast** in BB and save your Teraferma API token.
-3. In **Настройки модели**, choose a 32K, 64K, 128K or 200K context, output cap, default temperature and DFlash2 setting. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
-4. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
+3. In **Настройки модели**, choose a 32K, 64K, 128K or 200K context, output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
+4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
+5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
-Each new instance downloads about 31.5 GB of model and draft weights. Transfer may be billed. The local API is `http://127.0.0.1:18098/v1` during a rental.
+The estimate includes one hour of GPU and disk plus transfer for approximately 31.5 GB of model and draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
 To use **Microsoft Freehand · RentGPU Fast** instead of Pi, run `./install-freehand.sh` with `uv` installed and select the provider in a new BB chat. Freehand connects to the same loopback endpoint via ACP and runs commands with your account's permissions. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md)
 

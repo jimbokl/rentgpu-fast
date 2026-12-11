@@ -27,10 +27,13 @@ const { default: plugin } = await import("../server.ts");
 const context = 65536;
 const options = { context, maxOutput: 2048, temperature: 0.3, dflash: false };
 const empty = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputTokens: 0, lastUsage: null };
+const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, reliability: 0.99,
+  disk: 90, cuda: "12.8", price: 37, disk_rub: 0.5, net_down: 1500, traffic_rub: 0.5 };
 
 async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
-    providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false };
+    providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
+    offers: [{ ...offer }], balance: 100, requests: [] };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -51,10 +54,10 @@ async function fixture(t) {
       return Response.json({ requests: [{ decode_ms: 500, engine_generated: 101, first_engine_token_s: 0.13 }] });
     }
     assert.equal(url.origin, "https://teraferma.io");
+    state.requests.push([init?.method ?? "GET", url.pathname]);
     switch (url.pathname) {
-      case "/api/account": return Response.json({ verified: true, ssh_key_set: true, balance_rub: 100 });
-      case "/api/offers": return Response.json({ offers: [{ id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, reliability: 0.99,
-        disk: 90, cuda: "12.8", price: 37, disk_rub: 0.5, net_down: 1500, traffic_rub: 0.5 }] });
+      case "/api/account": return Response.json({ verified: true, ssh_key_set: true, balance_rub: state.balance });
+      case "/api/offers": return Response.json({ offers: state.offers });
       case "/api/instances":
         if (init?.method !== "POST") return Response.json({ instances: state.created ? [instance()] : [] });
         assert.deepEqual(JSON.parse(init.body), { offer_id: 71, template: "pytorch", disk: 80, ws_restore: false });
@@ -85,6 +88,33 @@ async function fixture(t) {
   const tick = async (ms = 3500) => { state.now += ms; state.wake(); await flush(); };
   return { actions, tick, memory, provider };
 }
+
+test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
+  const { actions, memory } = await fixture(t);
+  state.balance = 62;
+  state.offers.push({ ...offer, id: 72, price: 10, traffic_rub: null }, { ...offer, id: 73, price: 10, disk_rub: null });
+  const estimate = await actions.preflight(null);
+  assert.deepEqual(estimate.offer, { id: 71, hourlyRub: 47, diskHourlyRub: 10, networkMbps: 1500,
+    trafficRate: 0.5, downloadGb: 31.5, downloadRub: 15.75, firstHourRub: 62.75, checkedAt: state.now });
+  assert.match(estimate.problem, /63 ₽/);
+  assert.deepEqual(state.requests, [["GET", "/api/instances"], ["GET", "/api/offers"], ["GET", "/api/account"]]);
+  assert.equal(state.commands.length, 0);
+  assert.ok(!memory.has("managed-rental"));
+  assert.match((await actions.start(null)).message, /63 ₽/);
+  assert.equal(state.startCount, 0);
+  state.offers[0].traffic_rub = 0;
+  const updated = await actions.preflight(null);
+  assert.equal(updated.offer.downloadRub, 0);
+  assert.equal(updated.offer.firstHourRub, 47);
+  assert.equal(updated.problem, null);
+  state.offers[0].traffic_rub = 0.5;
+  assert.match((await actions.start(null)).message, /63 ₽/);
+  assert.equal(state.startCount, 0);
+  state.balance = 100;
+  await actions.start(null);
+  assert.equal(state.startCount, 1);
+  assert.equal(memory.get("managed-rental").offerId, updated.offer.id);
+});
 
 test("uses the selected window to launch and verify the engine, retries an unconfirmed stop", async t => {
   const { actions, tick, memory, provider } = await fixture(t);

@@ -4,6 +4,7 @@ import type { z } from "zod";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
+type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
 type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
@@ -41,9 +42,10 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [now, setNow] = useState(Date.now);
   const [secret, setSecret] = useState("");
   const [engine, setEngine] = useState<"seppia" | "strata">("strata");
+  const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "preflight" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
@@ -52,6 +54,12 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     setBusy(action);
     setError("");
     try {
+      if (action === "preflight") {
+        setPreflight(null);
+        setPreflight(await rpc.call("preflight", { rebuild: true, engine }));
+        return;
+      }
+      if (action === "start" || action === "configure") setPreflight(null);
       if ((action === "start" || action === "generation") && draft) {
         const next = await rpc.call("generation", draft);
         setStatus(next);
@@ -72,6 +80,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const button = "rounded-md border border-border px-3 py-2 text-sm disabled:opacity-50";
   const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
+  const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
   const options = draft ?? status?.generation;
   const inference = status?.inference;
   const gpu = status?.gpu;
@@ -81,16 +90,25 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
     <p role="status" className="mt-2 flex items-center gap-2 text-sm"><span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${status?.ready ? "bg-emerald-500" : status?.phase && status.phase !== "off" ? "bg-amber-500" : "bg-muted-foreground"}`} />{headline}</p>
     {status?.phase === "off" && status.canUseStrata && <label className="mt-3 flex items-center gap-2 text-sm">Движок
-      <select className="rounded-md border border-border bg-background px-2 py-1" value={engine} disabled={Boolean(busy)} onChange={event => setEngine(event.target.value === "strata" ? "strata" : "seppia")}>
+      <select className="rounded-md border border-border bg-background px-2 py-1" value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
         <option value="strata">Strata · 200K</option>
         <option value="seppia">Seppia · эксперимент</option>
       </select>
     </label>}
     <div className="my-5 flex flex-wrap gap-2">
-      <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!status?.configured || status.invalidToken || status.phase !== "off" || Boolean(busy)}>Запустить сервер и начать работать</button>
+      <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || Boolean(busy)}>Запустить сервер и начать работать</button>
+      {canStart && <button className={button} onClick={() => void act("preflight")} disabled={Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
       {status?.canStop && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
+    {status?.phase === "off" && preflight && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
+      {preflight.offer && <>
+        <p className="font-medium">Первый час и загрузка весов ≈ {money.format(preflight.offer.firstHourRub)} ₽</p>
+        <p className="mt-1 text-muted-foreground">{money.format(preflight.offer.hourlyRub)} ₽/ч с диском · {money.format(preflight.offer.downloadRub)} ₽ за {money.format(preflight.offer.downloadGb)} ГБ</p>
+        <p className="mt-1 text-muted-foreground">{tokens.format(preflight.offer.networkMbps)} Мбит/с · проверено в {new Date(preflight.offer.checkedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</p>
+      </>}
+      <p className={preflight.offer ? "mt-2" : undefined}>{preflight.problem ?? "На балансе хватает на первый час и загрузку весов."}</p>
+    </section>}
     {needsToken && <form className="mb-5 space-y-3" onSubmit={event => { event.preventDefault(); void act("configure"); }}>
       <p className="text-sm">Создайте токен в <a className="underline" href={status.tokenSettings} target="_blank" rel="noreferrer">настройках Терафермы</a> в разделе «API-токены» и вставьте его сюда один раз.</p>
       <label className="block text-sm">API-токен Терафермы

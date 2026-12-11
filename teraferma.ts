@@ -35,10 +35,6 @@ const offerSchema = z.object({
   verified: z.boolean(), reliability: z.number(), disk: z.number(), cuda: z.coerce.number(),
   price: z.number().positive(), disk_rub: z.number().nonnegative().nullish(), net_down: z.number().nullish(), traffic_rub: z.number().nonnegative().nullish(),
 });
-type Offer = z.infer<typeof offerSchema>;
-
-const expectedCost = (offer: Offer) => offer.price * plannedHours + (offer.traffic_rub ?? Infinity) * initialDownloadGb;
-
 export class TerafermaError extends Error {
   readonly status: number;
   readonly saving: boolean;
@@ -79,14 +75,21 @@ export function teraferma(token: string, signal: AbortSignal) {
     },
     async compatibleOffers(disk = diskGb, minMbps = 0) {
       const catalog = z.object({ offers: z.array(z.unknown()) }).parse(await request(`/offers?gpu=${gpu}&count=1`));
+      const extraDisk = Math.max(0, disk - 60);
       const offers = catalog.offers.flatMap(raw => {
         const offer = offerSchema.safeParse(raw);
         if (!offer.success) return [];
-        const item = offer.data;
-        const price = item.price + Math.max(0, disk - 60) * (item.disk_rub ?? 0);
-        return item.verified && item.cuda >= 12.8 && item.disk >= disk && item.vram >= 24 && price <= catalogCap && (item.net_down ?? 0) >= minMbps ? [{ ...item, price }] : [];
+        const { id, verified, cuda, vram, net_down, reliability } = offer.data;
+        const diskRate = extraDisk ? offer.data.disk_rub : 0;
+        const trafficRate = offer.data.traffic_rub;
+        if (!verified || cuda < 12.8 || vram < 24 || offer.data.disk < disk || net_down == null || net_down < minMbps || diskRate == null || trafficRate == null) return [];
+        const diskHourlyRub = extraDisk * diskRate;
+        const hourlyRub = offer.data.price + diskHourlyRub;
+        if (hourlyRub > catalogCap) return [];
+        return [{ id, reliability, networkMbps: net_down, hourlyRub, diskHourlyRub, trafficRate, downloadRub: trafficRate * initialDownloadGb }];
       });
-      offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || (b.net_down ?? 0) - (a.net_down ?? 0) || a.price - b.price || b.reliability - a.reliability);
+      const expectedCost = (offer: (typeof offers)[number]) => offer.hourlyRub * plannedHours + offer.downloadRub;
+      offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || b.networkMbps - a.networkMbps || a.hourlyRub - b.hourlyRub || b.reliability - a.reliability);
       return offers;
     },
     async start(offerId: number, disk = diskGb, restore = true) {
