@@ -1,0 +1,150 @@
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from run import MODEL
+
+
+ROOT = Path(__file__).resolve().parent
+FENCE = chr(96) * 3
+
+
+@contextlib.contextmanager
+def fixture(engine, bad_edit=False):
+    class Fixture(BaseHTTPRequestHandler):
+        last = None
+        requests = []
+
+        def log_message(self, *_):
+            pass
+
+        def send(self, payload, mime="application/json"):
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+        def do_GET(self):
+            if self.path == "/health":
+                value = {"loaded": True, "model": MODEL, "max_context": 204800}
+            elif self.path == "/metrics" and engine == "strata":
+                value = {"requests": [self.last] if self.last else []}
+            elif self.path == "/v1/stats" and engine == "seppia":
+                value = {"last_request": self.last, "kv": {"max_tokens": 204800}}
+            else:
+                self.send_error(404)
+                return
+            self.send(json.dumps(value))
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.requests.append(body)
+            prompt = body["messages"][0]["content"]
+            tokens = body["max_tokens"]
+            finish = "stop"
+            if "WARMUP" in prompt:
+                chunks = [{"content": "WARMUP-203"}]
+            elif FENCE + "python\n" in prompt:
+                code = prompt.split(FENCE + "python\n")[1].removesuffix(FENCE).replace("row_037 = 108047", "row_037 = 712345")
+                if bad_edit:
+                    code = code.replace("# inventory count 037", "# altered comment")
+                chunks = [{"content": code}]
+            elif "Call the read tool" in prompt:
+                chunks = [{"tool_calls": [{"index": 0, "function": {"name": "read", "arguments": '{"path"'}}]},
+                          {"tool_calls": [{"index": 0, "function": {"arguments": ':"fixture.txt"}'}}]}]
+                finish = "tool_calls"
+            elif "exact value only" in prompt:
+                chunks = [{"content": "BB-CHECK-4821"}]
+            elif "Keeper code" in prompt:
+                chunks = [{"content": "KALIN-437-BRAVO"}]
+            elif "private fixture" in prompt:
+                chunks = [{"content": "expected replay answer"}]
+            else:
+                chunks = [{"content": "Synthetic long output."}]
+                finish = "length"
+            ms = (1000 if engine == "strata" else 600) + len(self.requests)
+            total = 195305 if "Keeper code" in prompt else 30
+            if engine == "strata":
+                type(self).last = {"engine_generated": tokens, "decode_ms": ms, "prompt_ms": 100,
+                                   "first_engine_token_s": 0.1, "prompt_total": total, "reused": 0}
+            else:
+                type(self).last = {"generated_tokens": tokens, "decode_s": ms / 1000, "prefill_s": 0.1,
+                                   "ttft_s": 0.1, "prompt_tokens": total, "reused_tokens": 0,
+                                   "spec_accepted_tokens": 10, "spec_rounds": 5}
+            events = [{"choices": [{"delta": part, "finish_reason": None}]} for part in chunks]
+            events.append({"choices": [{"delta": {}, "finish_reason": finish}],
+                           "usage": {"prompt_tokens": total, "completion_tokens": tokens}})
+            sse = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events) + "data: [DONE]\r\n\r\n"
+            self.send(sse, "text/event-stream")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        serving.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", Fixture.requests
+        finally:
+            server.shutdown()
+            serving.join()
+
+
+class BenchmarksTest(unittest.TestCase):
+    def cli(self, name, *args):
+        return subprocess.run([sys.executable, ROOT / name, *args], text=True, capture_output=True, timeout=10)
+
+    def test_comparison_replays_identical_inputs_and_reports_comment_regression(self):
+        with tempfile.TemporaryDirectory() as output:
+            path = Path(output)
+            baseline, candidate = path / "baseline.jsonl", path / "candidate.jsonl"
+            replay = path / "private.json"
+            replay.write_text(json.dumps([{"messages": [{"role": "user", "content": "private fixture"}],
+                                          "max_tokens": 32, "expected_text": "expected replay answer"}]))
+            with fixture("strata") as (base, a), fixture("seppia", bad_edit=True) as (variant, b):
+                settings = ("--rounds", "1", "--deep", "--replay", replay)
+                result = self.cli("run.py", "strata", base, baseline, *settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self.cli("run.py", "seppia", variant, candidate, *settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(a, b)
+            log = candidate.read_text(encoding="utf-8")
+            self.assertNotIn("private fixture", log)
+            self.assertNotIn("expected replay answer", log)
+            report = self.cli("compare.py", baseline, candidate)
+            self.assertEqual(report.returncode, 1, report.stderr)
+            self.assertIn("Кандидат не прошёл проверки: edit-cold, edit-warm", report.stdout)
+            self.assertIn("| tool-call | OK | OK |", report.stdout)
+            self.assertIn("| recall-196k | OK | OK |", report.stdout)
+
+            changed = [json.loads(line) for line in log.splitlines()]
+            changed[0]["plan"][-1]["check"] = "different expectation"
+            changed[-2]["check"] = "different expectation"
+            candidate.write_text("".join(json.dumps(row) + "\n" for row in changed))
+            report = self.cli("compare.py", baseline, candidate)
+            self.assertEqual(report.returncode, 2)
+            self.assertIn("Разные окна, входы, порядок или критерии качества", report.stderr)
+            candidate.write_text(log.rsplit("\n", 2)[0] + "\n")
+            report = self.cli("compare.py", baseline, candidate)
+            self.assertEqual(report.returncode, 2)
+            self.assertIn("прогон не завершён", report.stderr)
+
+            faster = [json.loads(line) for line in baseline.read_text(encoding="utf-8").splitlines()]
+            for entry in faster:
+                if "wall_s" in entry:
+                    entry["wall_s"] /= 2
+            candidate.write_text("".join(json.dumps(row) + "\n" for row in faster))
+            report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2")
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertIn("2.00×", report.stdout)
+            report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2.1")
+            self.assertEqual(report.returncode, 1)
+            self.assertIn("Замер ниже заданной цели 2.1×.", report.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
