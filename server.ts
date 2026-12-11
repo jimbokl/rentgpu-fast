@@ -1,0 +1,538 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { access } from "node:fs/promises";
+import { homedir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { modelPort, modelProxy, tunnelPort } from "./model-proxy";
+import { catalogCap, dashboard, diskGb, gpu, initialDownloadGb, teraferma, template, tokenSettings, TerafermaError, type Instance } from "./teraferma";
+
+const run = promisify(execFile);
+const host = "root@teraferma.io";
+const key = `${homedir()}/.ssh/teraferma_qwen4_ed25519`;
+const assets = `${homedir()}/.local/share`;
+const engineSchema = z.enum(["seppia", "strata"]);
+const engineFiles = {
+  strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json"] },
+  seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "runtime.sha256"] },
+} as const;
+const socket = `${homedir()}/.ssh/tera-qwen-agent.sock`;
+const oldSocket = `${homedir()}/.ssh/tera-qwen-control.sock`;
+const hour = 3600_000;
+const idle = 10 * 60_000;
+const healthTimeout = 5000;
+const healthFailuresBeforeRecovery = 3;
+const setupLimit = 40 * 60_000;
+const defaultMinMbps = 1000;
+const weightsBytes = 30_881_001_760;
+const gigabytes = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+const pendingWait = 90_000;
+const inspectSetup = (remoteDir: string) => `mkdir -p ${remoteDir}/logs
+cd ${remoteDir}
+if test -f setup.failed || test -f serve.failed; then printf failed
+elif test -f .ready; then printf ready
+elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
+    printf 'preparing '
+    find model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '%b\\n' 2>/dev/null | awk '{sum += $1 * 512} END {printf "%.0f", sum}'
+else printf missing; fi`;
+const beginSetup = (remoteDir: string) => `cd ${remoteDir}
+nohup bash prepare-cloud.sh >> logs/setup.log 2>&1 </dev/null &
+echo $! > setup.pid`;
+const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
+const rentalSchema = z.object({
+  id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(),
+  rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
+  idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
+  offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
+});
+type Rental = z.infer<typeof rentalSchema>;
+const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
+const metricsSchema = z.object({ decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative(), generated_tokens: z.number().int().nonnegative() });
+const strataMetricsSchema = z.object({ requests: z.array(z.object({
+  decode_ms: z.number().nonnegative(), first_engine_token_s: z.number().nonnegative(), engine_generated: z.number().int().nonnegative(),
+})) });
+const statusSchema = z.object({
+  configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
+  engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(),
+  phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
+  download: z.number().min(0).max(1).nullable(),
+  serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
+  billingAt: z.number().nullable(), billing: z.boolean().nullable(), deadline: z.number().nullable(), idleAt: z.number().nullable(), idleDisabled: z.boolean(),
+  message: z.string().nullable(), lastStop: z.enum(["manual", "idle"]).nullable(),
+  dashboard: z.string(), tokenSettings: z.string(),
+});
+export const rpcContract = defineRpcContract({
+  status: { input: z.null(), output: statusSchema },
+  configure: { input: tokenSchema, output: statusSchema },
+  start: { input: z.null().or(rebuildSchema), output: statusSchema },
+  attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
+  auto_stop: { input: z.boolean(), output: statusSchema },
+  stop: { input: z.null(), output: statusSchema },
+});
+
+function sshArgs(port: number, serverId?: number) {
+  return ["-i", key, "-p", String(port), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", ...(serverId === undefined ? [] : ["-o", `HostKeyAlias=teraferma-qwen-${serverId}`])];
+}
+const closeTunnel = (port: number, path = socket) => run("/usr/bin/ssh", [...sshArgs(port), "-S", path, "-O", "exit", host], { timeout: 3500 }).catch(() => undefined);
+const tunnelIsRunning = (port: number, signal: AbortSignal) =>
+  run("/usr/bin/ssh", [...sshArgs(port), "-S", socket, "-O", "check", host], { timeout: 3500, signal }).then(() => true, () => false);
+
+async function ready(signal: AbortSignal) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${tunnelPort}/health`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(healthTimeout)]),
+    });
+    const health = await response.json();
+    return response.ok && health.loaded === true && health.max_context === 204800 && health.model === "qwen4-35b-a3b-abliterated-q3-strata-1m";
+  } catch { return false; }
+}
+
+const matching = (srv: Instance) => srv.status !== "stopped" && srv.gpu === gpu && srv.gpu_count === 1 && srv.template === template;
+const describe = (error: unknown) => error instanceof Error ? error.message : "Тераферма недоступна.";
+
+export default async function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({ apiToken: { type: "string", label: "API-токен Терафермы", secret: true } });
+  let token = (await settings.get()).apiToken;
+  const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
+  let rental: Rental | null = managed.success ? managed.data : null;
+  const canUseStrata = await access(`${engineFiles.strata.local}/profile.json`).then(() => true, () => false);
+  const old = z.object({ port: z.number().int().min(1).max(65535), url: z.string() }).safeParse(await bb.storage.kv.get("hour-slot"));
+  const oldId = old.success ? /^https:\/\/teraferma\.io\/kabinet\/#server\/(\d{1,12})$/.exec(old.data.url)?.[1] : undefined;
+  let legacyId = !managed.success && oldId ? Number(oldId) : null;
+  const proxy = modelProxy();
+  const abort = new AbortController();
+  let listening = false;
+  let instance: Instance | null = null;
+  let previousInstance: Instance | null = null;
+  let isReady = false;
+  let hasBeenReady = false;
+  let message: string | null = null;
+  let invalidToken = false;
+  let lastStop: "manual" | "idle" | null = null;
+  let tunnelPortNumber: number | null = null;
+  let healthFailures = 0;
+  let connecting: Promise<void> | null = null;
+  let setupMessage: string | null = null;
+  let download: number | null = null;
+  let metrics: z.infer<typeof metricsSchema> | null = null;
+  let lastMetricsAt = 0;
+  let setupFailure: string | null = null;
+  let connection: AbortController | null = null;
+  let lastConnect = 0;
+  let lastAutoStop = 0;
+  let lateReminder = false;
+  let expiryReminder = false;
+  let stayAwake: ChildProcess | null = null;
+  let queue: Promise<unknown> = Promise.resolve();
+  let polling = false;
+
+  function exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const result = queue.then(job);
+    queue = result.catch(() => undefined);
+    return result;
+  }
+  const store = async (value: Rental | null) => {
+    await bb.storage.kv.set("managed-rental", value);
+    rental = value;
+    proxy.setUnavailable(value?.stopping ? "Тераферма останавливает Qwen4." : value?.verified ? "BB восстанавливает SSH-туннель к Qwen4." : value ? "Qwen4 готовится. Статус запуска виден в панели Терафермы в BB." : "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.");
+  };
+  const speak = (text: string) => { void run("/usr/bin/say", [text], { timeout: 12000 }).catch(() => undefined); };
+  function updatePower(enabled: boolean) {
+    if (enabled && !stayAwake && process.platform === "darwin") {
+      stayAwake = spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
+      stayAwake.on("error", () => { stayAwake = null; });
+      stayAwake.unref();
+    } else if (!enabled && stayAwake) {
+      stayAwake.kill();
+      stayAwake = null;
+    }
+  }
+  const api = () => {
+    if (!token || invalidToken) throw new Error("Добавьте действующий API-токен Терафермы.");
+    return teraferma(token, abort.signal);
+  };
+  function handleError(error: unknown) {
+    if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
+    message = describe(error);
+  }
+  const canStop = () => Boolean(rental?.id && !rental.stopping && instance?.status !== "stopped");
+  function readStatus(): z.infer<typeof statusSchema> {
+    const activity = proxy.activity();
+    const billingAt = rental?.billingAt ?? null;
+    const displayedInstance = instance ?? previousInstance;
+    return {
+      configured: Boolean(token), invalidToken, ready: isReady, active: activity.active,
+      engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
+      phase: rental?.stopping ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
+      canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
+      hourlyRub: displayedInstance?.price_rub_hour ?? null, costRub: displayedInstance?.cost_rub ?? null,
+      trafficRub: displayedInstance?.traffic_rub ?? null,
+      billing: instance?.billing ?? null, billingAt, deadline: billingAt === null ? null : billingAt + hour,
+      idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
+      idleDisabled: rental?.idleDisabled === true,
+      message: rental?.failure ?? message ?? setupMessage ?? (instance?.note === "Сервер готов" && !isReady ? null : instance?.note) ?? instance?.stage_note ?? null, lastStop,
+      dashboard: rental?.id ? `https://teraferma.io/kabinet/#server/${rental.id}` : dashboard,
+      tokenSettings,
+    };
+  }
+  async function stopLocal() {
+    connection?.abort();
+    await connecting;
+    if (tunnelPortNumber !== null) await closeTunnel(tunnelPortNumber);
+    tunnelPortNumber = null;
+    healthFailures = 0;
+    isReady = false;
+    proxy.allow(false);
+  }
+  function connect(port: number, serverId: number, rebuild: boolean, openTunnel: boolean) {
+    if (connecting || Date.now() - lastConnect < 20_000) return;
+    lastConnect = Date.now();
+    const controller = new AbortController();
+    const config = engineFiles[rental?.engine ?? "strata"];
+    connection = controller;
+    const signal = AbortSignal.any([controller.signal, abort.signal]);
+    connecting = (async () => {
+      const args = sshArgs(port, serverId);
+      if (openTunnel) {
+        if (tunnelPortNumber !== null && tunnelPortNumber !== port) await closeTunnel(tunnelPortNumber);
+        await closeTunnel(port);
+        tunnelPortNumber = null;
+        healthFailures = 0;
+      }
+      if (signal.aborted) return;
+      try {
+        if (rebuild) {
+          const remote = (command: string) => run("/usr/bin/ssh", [...args, host, command], { timeout: 12000, signal });
+          const { stdout } = await remote(inspectSetup(config.remote));
+          const [stage, received] = (stdout.trim().split("\n").at(-1) ?? "").split(" ");
+          if (stage === "missing") {
+            const scpArgs = args.map(arg => arg === "-p" ? "-P" : arg);
+            const setupFiles = config.files.map(file => `${config.local}/${file}`);
+            await run("/usr/bin/scp", [...scpArgs, ...setupFiles, `${host}:${config.remote}/`], { timeout: 120000, signal });
+            await remote(beginSetup(config.remote));
+          }
+          if (stage !== "ready") {
+            if (!signal.aborted) {
+              const bytes = Math.min(Number(received) || 0, weightsBytes);
+              download = stage === "preparing" ? bytes / weightsBytes : null;
+              if (stage === "failed") setupFailure = "Qwen завершила подготовку с ошибкой. Аренда останавливается.";
+              else if (bytes >= weightsBytes) setupMessage = "Веса загружены. Проверяем контрольные суммы.";
+              else if (bytes > 0) setupMessage = `Основные веса: ${gigabytes.format(bytes / 1e9)} из ${gigabytes.format(weightsBytes / 1e9)} ГБ.`;
+              else setupMessage = "Тераферма загружает модель из исходных файлов.";
+            }
+            return;
+          }
+          setupMessage = null;
+          download = null;
+        }
+        await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh`], { timeout: 16000, signal });
+        if (openTunnel) {
+          await run("/usr/bin/ssh", [...args, "-M", "-S", socket, "-fNT", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${tunnelPort}:127.0.0.1:8098`, host], { timeout: 15000, signal });
+          tunnelPortNumber = port;
+        }
+      } catch {
+        if (!signal.aborted) message = rental?.verified ? "BB повторит проверку соединения с Qwen4." : "Не удалось запустить Qwen или подключить SSH. BB повторит подключение.";
+      }
+    })().finally(() => { connecting = null; connection = null; });
+  }
+  async function checkConnection(current: Rental, hostId: number, port: number) {
+    if (tunnelPortNumber !== port) {
+      if (proxy.activity().active) return;
+      isReady = false;
+      proxy.allow(false);
+      connect(port, hostId, current.rebuild === true, true);
+      return;
+    }
+    if (await ready(abort.signal)) {
+      healthFailures = 0;
+      isReady = true;
+      if (!hasBeenReady) {
+        if (!current.verified) await store({ ...current, verified: true });
+        hasBeenReady = true;
+        proxy.reset();
+        proxy.arm();
+      }
+      proxy.allow(true);
+      if (Date.now() - lastMetricsAt >= 8000) {
+        lastMetricsAt = Date.now();
+        const seppia = current.engine === "seppia";
+        try {
+          const response = await fetch(`http://127.0.0.1:${tunnelPort}${seppia ? "/v1/stats" : "/metrics"}`, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) });
+          if (response.ok) {
+            const body = await response.json();
+            if (seppia) {
+              const last = metricsSchema.safeParse(body.last_request);
+              if (last.success && last.data.generated_tokens > 0) metrics = last.data;
+            } else {
+              const reading = strataMetricsSchema.safeParse(body).data?.requests[0];
+              if (reading && reading.decode_ms > 0 && reading.engine_generated > 0) {
+                metrics = { decode_tok_s: Math.max(0, reading.engine_generated - 1) * 1000 / reading.decode_ms,
+                  ttft_s: reading.first_engine_token_s, generated_tokens: reading.engine_generated };
+              }
+            }
+          }
+        } catch { /* Stats never gate readiness. */ }
+      }
+      return;
+    }
+
+    healthFailures++;
+    if (healthFailures < healthFailuresBeforeRecovery || abort.signal.aborted) return;
+    if (!await tunnelIsRunning(port, abort.signal)) {
+      if (abort.signal.aborted || proxy.activity().active) return;
+      isReady = false;
+      proxy.allow(false);
+      proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
+      tunnelPortNumber = null;
+      lastConnect = 0;
+      connect(port, hostId, current.rebuild === true, true);
+      return;
+    }
+    if (!proxy.activity().active && !abort.signal.aborted) {
+      connect(port, hostId, current.rebuild === true, false);
+    }
+  }
+  async function requestStop(reason: "manual" | "idle" | "setup") {
+    const current = rental;
+    if (!current?.id || !canStop()) return;
+    const activity = proxy.activity();
+    if (reason === "idle" && (current.idleDisabled || activity.active || activity.lastActivity === null || Date.now() - activity.lastActivity < idle)) return;
+    proxy.allow(false);
+    try {
+      await api().stop(current.id, current.verified === true && !current.rebuild);
+      await store({ ...current, stopping: reason === "setup" ? "manual" : reason, ...(reason === "setup" && { failure: setupFailure ?? "Срок подготовки истёк. Аренда остановлена." }) });
+      isReady = false;
+      message = null;
+    } catch (error) {
+      proxy.allow(isReady);
+      throw error;
+    }
+  }
+  async function reconcile() {
+    if ((!rental && !legacyId) || !token || invalidToken || abort.signal.aborted) return;
+    const client = api();
+    if (legacyId !== null) {
+      const legacy = await client.get(legacyId);
+      if (legacy.status === "stopped") previousInstance = legacy;
+      else if (matching(legacy)) {
+        const stopping = legacy.note?.startsWith("Сохраняем папку") ? "manual" : undefined;
+        await store({ id: legacyId, requestedAt: Date.now(), ...(stopping && { stopping, verified: true }) });
+      }
+      await bb.storage.kv.delete("hour-slot");
+      legacyId = null;
+    }
+    if (!rental) return;
+    if (!rental.id) {
+      const active = (await client.list()).filter(matching);
+      const requestTime = rental.requestedAt;
+      const found = active.filter(srv => srv.created_at == null || Date.parse(srv.created_at) >= requestTime - 10_000);
+      if (found.length === 1) await store({ ...rental, id: found[0].id });
+      else if (active.length === 0 && Date.now() - requestTime > pendingWait) {
+        await store(null);
+        message = "Тераферма не создала сервер. Можно повторить запуск.";
+      }
+      return;
+    }
+    instance = await client.get(rental.id);
+    message = null;
+    if (instance.status === "stopped") {
+      const stopped = instance;
+      const retryOffer = rental.stopping === "network" && !rental.retriedNetwork && rental.billingAt === undefined
+        && stopped.cost_rub === 0 && stopped.traffic_rub === 0 ? rental.offerId : undefined;
+      const minMbps = rental.minMbps;
+      const engine = rental.engine;
+      previousInstance = stopped;
+      lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
+      const networkFailure = `Тераферма подставила машину с каналом ниже ${minMbps} Мбит/с. Сервер остановлен.`;
+      message = rental.stopping === "network" ? networkFailure : rental.failure ?? stopped.error ?? null;
+      await store(null);
+      updatePower(false);
+      await stopLocal();
+      setupMessage = null;
+      download = null;
+      setupFailure = null;
+      proxy.reset();
+      instance = null;
+      if (retryOffer !== undefined) {
+        try {
+          await start({ rebuild: true, minMbps, engine }, retryOffer);
+          message = "Тераферма выдала медленную машину. Проверяем следующее предложение RTX 4090.";
+        } catch (error) {
+          handleError(error);
+          message = `${networkFailure} ${message}`;
+          previousInstance = stopped;
+        }
+      }
+      return;
+    }
+    const mbps = instance.specs?.net_down_mbps;
+    if (rental.minMbps && !rental.stopping && !rental.verified && mbps != null && mbps < rental.minMbps) {
+      await client.stop(rental.id, false);
+      await store({ ...rental, stopping: "network" });
+      return;
+    }
+    if (instance.billing && !rental.billingAt) {
+      const since = Date.parse(instance.billing_since ?? "");
+      const billingAt = Number.isFinite(since) ? Math.min(Date.now(), Math.max(rental.requestedAt, since)) : Date.now();
+      await store({ ...rental, billingAt });
+    }
+    updatePower(Boolean(rental?.billingAt));
+    if (!rental || rental.stopping) return;
+    if (setupFailure) {
+      await requestStop("setup");
+      return;
+    }
+    if (rental.rebuild && !rental.verified && rental.billingAt && Date.now() - rental.billingAt >= setupLimit) {
+      await requestStop("setup");
+      return;
+    }
+    if (instance.status !== "running" || instance.workspace_ready === false) return;
+    if (instance.workspace_ready === true && rental.billingAt && !rental.rebuild) proxy.arm();
+    const access = instance.access?.ssh;
+    if (access?.host === "teraferma.io" && access.user === "root") {
+      await checkConnection(rental, instance.id, access.port);
+    }
+    const started = rental.billingAt;
+    if (started && !lateReminder && Date.now() >= started + hour - 300_000 && Date.now() < started + hour) {
+      lateReminder = true;
+      speak("Через пять минут пройдёт час аренды Терафермы.");
+    }
+    if (started && !expiryReminder && Date.now() >= started + hour) {
+      expiryReminder = true;
+      speak("Прошёл час аренды Терафермы.");
+    }
+    const activity = proxy.activity();
+    if (!rental?.idleDisabled && canStop() && !activity.active && activity.lastActivity !== null && Date.now() - activity.lastActivity >= idle && Date.now() - lastAutoStop >= 20_000) {
+      lastAutoStop = Date.now();
+      await requestStop("idle");
+    }
+  }
+  const poll = () => {
+    if (polling || abort.signal.aborted) return;
+    polling = true;
+    void exclusive(reconcile).catch(handleError).finally(() => { polling = false; });
+  };
+  settings.onChange(value => { token = value.apiToken; invalidToken = false; poll(); });
+
+  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number) {
+    if (rental || legacyId) return readStatus();
+    if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
+    const engine = options?.engine ?? "strata";
+    const config = engineFiles[engine];
+    try { await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]); }
+    catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
+    previousInstance = null;
+    lastStop = null;
+    message = null;
+    setupMessage = null;
+    download = null;
+    setupFailure = null;
+    metrics = null;
+    lastMetricsAt = 0;
+    lateReminder = false;
+    expiryReminder = false;
+    hasBeenReady = false;
+    lastConnect = 0;
+    lastAutoStop = 0;
+    const client = api();
+    const disk = diskGb;
+    const minMbps = options?.minMbps ?? defaultMinMbps;
+    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(disk, minMbps), client.account()]);
+    const offers = catalog.filter(offer => offer.id !== excludedOffer);
+    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
+    if (!offers.length) throw new Error(`Свободной подходящей RTX 4090 до ${catalogCap} ₽/ч сейчас нет.`);
+    if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
+    const startupCost = (offer: (typeof offers)[number]) => offer.price + (offer.traffic_rub ?? 0) * initialDownloadGb;
+    const affordable = offers.filter(offer => startupCost(offer) <= account.balance_rub);
+    affordable.sort((a, b) => Number((b.net_down ?? 0) >= 1000) - Number((a.net_down ?? 0) >= 1000));
+    if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
+    if (!affordable.length) throw new Error(`Для часа аренды и загрузки весов нужно около ${Math.ceil(Math.min(...offers.map(startupCost)))} ₽ на балансе.`);
+    for (const offer of affordable.slice(0, 5)) {
+      const pending: Rental = {
+        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine,
+        ...(excludedOffer !== undefined && { retriedNetwork: true }),
+      };
+      await store(pending);
+      try {
+        const id = await client.start(offer.id, disk, false);
+        await store({ ...pending, id });
+        return;
+      } catch (error) {
+        if (error instanceof TerafermaError && error.offerUnavailable) {
+          message = "Машину уже заняли. Пробуем следующее предложение RTX 4090.";
+          continue;
+        }
+        if (error instanceof TerafermaError && error.status < 500 && ![408, 409, 429].includes(error.status)) await store(null);
+        throw error;
+      }
+    }
+    await store(null);
+    throw new Error("Доступные RTX 4090 уже заняли. Тераферма не создала аренду, можно повторить поиск.");
+  }
+  const safely = async (operation: () => Promise<unknown>) => exclusive(async () => {
+    try { await operation(); } catch (error) { handleError(error); }
+    return readStatus();
+  });
+  bb.rpc.register(rpcContract, {
+    status: readStatus,
+    configure: value => safely(async () => {
+      const account = await teraferma(value, abort.signal).account();
+      if (!account.verified || !account.ssh_key_set) throw new Error("Подтвердите почту и добавьте SSH-ключ в настройках Терафермы.");
+      await settings.experimental_set({ apiToken: value });
+      token = value;
+      invalidToken = false;
+      message = null;
+      poll();
+    }),
+    start: options => safely(() => start(options)),
+    attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
+      if (rental) throw new Error("BB уже управляет арендой Терафермы.");
+      const current = await api().get(id);
+      const created = Date.parse(current.created_at ?? "");
+      if (!matching(current) || !Number.isFinite(created) || Date.now() - created > 900_000) throw new Error("Подключить можно недавно созданную аренду RTX 4090 с PyTorch.");
+      const config = engineFiles[engine];
+      await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]);
+      await store({ id, requestedAt: created, rebuild: true, minMbps, engine });
+      instance = current;
+      message = null;
+      poll();
+    }),
+    auto_stop: enabled => safely(async () => {
+      if (!rental?.id || rental.stopping) return;
+      await store({ ...rental, idleDisabled: !enabled });
+      if (enabled) {
+        proxy.reset();
+        if (isReady) proxy.arm();
+        lastAutoStop = 0;
+      }
+    }),
+    stop: () => safely(() => requestStop("manual")),
+  });
+  bb.cli.register({
+    name: "tera-qwen-slot", summary: "Управление арендой Qwen в Тераферме",
+    commands: [{ name: "status", summary: "Статус аренды", usage: "bb tera-qwen-slot status" }],
+    async run([action]) {
+      return { exitCode: 0, stdout: action === "status" ? JSON.stringify(readStatus()) : "bb tera-qwen-slot status" };
+    },
+  });
+  bb.background.service("qwen-session", {
+    async start(signal) {
+      if (old.success) await closeTunnel(old.data.port, oldSocket);
+      await proxy.listen();
+      if (rental?.verified) proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
+      else if (rental) proxy.setUnavailable("Qwen4 готовится. Статус запуска виден в панели Терафермы в BB.");
+      listening = true;
+      try {
+        while (!signal.aborted) {
+          poll();
+          await sleep(3500, undefined, { signal }).catch(() => undefined);
+        }
+      } finally {
+        listening = false;
+        proxy.close();
+      }
+    },
+  });
+  bb.onDispose(async () => { abort.abort(); updatePower(false); await stopLocal(); });
+}

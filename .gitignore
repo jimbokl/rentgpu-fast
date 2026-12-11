@@ -1,0 +1,6 @@
+dist/
+node_modules
+*.part
+__pycache__/
+cloud/seppia-sm89-linux-x86_64.gz
+.DS_Store
