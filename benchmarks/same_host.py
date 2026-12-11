@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from compare import load as load_benchmark
+from compare import compare, load as load_benchmark
 from run import MODEL, get, load_replays
 
 
@@ -137,20 +137,21 @@ def measure_stage(workspace, manifest, attempt, stage):
 def run_profile(workspace, profile, source, port, extras, args, manifest, attempt):
     name = attempt["name"]
     engine = workspace / name
-    prepare = ["bash", "./prepare-cloud.sh", args.drafting]
+    drafting = attempt["drafting"]
+    prepare = ["bash", "./prepare-cloud.sh", drafting]
     with measure_stage(workspace, manifest, attempt, "prepare"):
         engine.mkdir()
         for file in (*LAUNCH_FILES, *extras):
             shutil.copyfile(REPO / source / file, engine / file)
         shutil.copyfile(REPO / "shared-weights.sh", engine / "shared-weights.sh")
-        print(f"Preparing {profile}: {engine / 'prepare.log'}", flush=True)
+        print(f"Preparing {name}: {engine / 'prepare.log'}", flush=True)
         with (engine / "prepare.log").open("x") as log, process_group(prepare, engine, log) as process:
             check_status(prepare, process, timeout=36 * 60)
 
     start = ["./start-cloud.sh"]
     if profile == "seppia":
         start.append(str(port))
-    start += [str(CONTEXT), args.drafting]
+    start += [str(CONTEXT), drafting]
     base = f"http://127.0.0.1:{port}"
     result = workspace / f"{name}.jsonl"
     # Keep the process-group leader alive after the launcher backgrounds the model.
@@ -162,10 +163,12 @@ def run_profile(workspace, profile, source, port, extras, args, manifest, attemp
                 probe.bind(("127.0.0.1", port))
             log = model.enter_context((engine / "launch.log").open("x"))
             process = model.enter_context(process_group(command, engine, log))
-            print(f"Waiting for {profile} on {base}", flush=True)
+            print(f"Waiting for {name} on {base}", flush=True)
             wait_ready(process, base, engine)
-        bench = [sys.executable, str(HERE / "run.py"), profile, base, str(result),
-                 "--context", str(CONTEXT), "--deep", "--timeout", "300"]
+        bench = [sys.executable, str(HERE / "run.py"), attempt["label"], base, str(result),
+                 "--engine", profile, "--context", str(CONTEXT), "--deep", "--timeout", "300"]
+        if profile == "seppia":
+            bench += ["--expect-drafter", "none" if drafting == "off" else drafting]
         if args.replay:
             bench += ["--replay", str(args.replay)]
         with measure_stage(workspace, manifest, attempt, "benchmark"):
@@ -189,26 +192,31 @@ def benchmark_profiles(workspace, args, inputs):
         save_manifest(workspace, manifest)
 
     results = []
-    for profile, source, port, extras in PROFILES:
-        attempts = manifest["profiles"].setdefault(profile, [])
+    drafting = inputs["drafting"]
+    runs = [(profile[0], profile, "dflash2" if drafting == "compare" else drafting) for profile in PROFILES]
+    if drafting == "compare":
+        profile, source, _, extras = PROFILES[1]
+        runs.append(("seppia-off", (profile, source, 8100, extras), "off"))
+    for label, (profile, source, port, extras), mode in runs:
+        attempts = manifest["profiles"].setdefault(label, [])
         if not isinstance(attempts, list) or not all(isinstance(attempt, dict) for attempt in attempts):
-            raise ValueError(f"Invalid benchmark history for {profile}.")
+            raise ValueError(f"Invalid benchmark history for {label}.")
         if attempts and attempts[-1].get("status") == "complete":
-            last_name = profile if len(attempts) == 1 else f"{profile}-{len(attempts)}"
+            last_name = label if len(attempts) == 1 else f"{label}-{len(attempts)}"
             previous = workspace / f"{last_name}.jsonl"
             try:
                 valid = file_hash(previous) == attempts[-1].get("result_sha256")
             except OSError:
                 valid = False
             if valid:
-                print(f"Reusing completed {profile} benchmark: {previous}", flush=True)
+                print(f"Reusing completed {label} benchmark: {previous}", flush=True)
                 results.append(previous)
                 continue
-            print(f"Previous {profile} log changed or is unavailable. Starting another attempt.", flush=True)
+            print(f"Previous {label} log changed or is unavailable. Starting another attempt.", flush=True)
 
         wait_gpu_idle(timeout=0)
-        name = f"{profile}-{len(attempts) + 1}" if attempts else profile
-        attempt = {"name": name, "status": "running", "stage": "init", "seconds": {}}
+        name = f"{label}-{len(attempts) + 1}" if attempts else label
+        attempt = {"name": name, "label": label, "drafting": mode, "status": "running", "stage": "init", "seconds": {}}
         attempts.append(attempt)
         result = workspace / f"{name}.jsonl"
         try:
@@ -225,11 +233,20 @@ def benchmark_profiles(workspace, args, inputs):
     return results
 
 
+def report(results, min_speedup):
+    baseline, *variants = [load_benchmark(path) for path in results]
+    failures = [compare(baseline, variant, min_speedup) for variant in variants]
+    if len(variants) == 2:
+        compare(*variants, target=None)
+    return int(all(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path("/workspace"))
     parser.add_argument("--resume", type=Path, help="Continue an existing rentgpu-ab-* run on the same host.")
-    parser.add_argument("--drafting", choices=("dflash2", "off"), default="dflash2")
+    parser.add_argument("--drafting", choices=("dflash2", "off", "compare"), default="dflash2",
+                        help="Compare adds a third run with Seppia drafting disabled.")
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--min-speedup", type=float, default=2)
     args = parser.parse_args()
@@ -249,10 +266,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError("Another benchmark is running in this directory.") from None
-            baseline, candidate = benchmark_profiles(workspace, args, inputs)
-            compare = [sys.executable, str(HERE / "compare.py"), str(baseline), str(candidate),
-                       "--min-speedup", str(args.min_speedup)]
-            return subprocess.run(compare, check=False).returncode
+            return report(benchmark_profiles(workspace, args, inputs), args.min_speedup)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
     except KeyboardInterrupt:

@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from run import MODEL
-from same_host import benchmark_profiles, measure_stage, process_group, wait_ready
+from run import MODEL, exact
+from same_host import benchmark_profiles, measure_stage, process_group, report, wait_ready
 
 
 ROOT = Path(__file__).resolve().parent
@@ -21,7 +21,7 @@ FENCE = chr(96) * 3
 
 
 @contextlib.contextmanager
-def fixture(engine, bad_edit=False, context=204800):
+def fixture(engine, bad_quality=False, context=204800, drafter="dflash2"):
     class Fixture(BaseHTTPRequestHandler):
         last = None
         requests = []
@@ -41,7 +41,7 @@ def fixture(engine, bad_edit=False, context=204800):
             elif self.path == "/metrics" and engine == "strata":
                 value = {"requests": [self.last] if self.last else []}
             elif self.path == "/v1/stats" and engine == "seppia":
-                value = {"last_request": self.last, "kv": {"max_tokens": 204800}}
+                value = {"last_request": self.last, "kv": {"max_tokens": 204800}, "drafter": {"kind": drafter}}
             else:
                 self.send_error(404)
                 return
@@ -59,7 +59,7 @@ def fixture(engine, bad_edit=False, context=204800):
                 chunks = [{"content": "WARMUP-203"}]
             elif FENCE + "python\n" in prompt:
                 code = prompt.split(FENCE + "python\n")[1].removesuffix(FENCE).replace("row_037 = 108047", "row_037 = 712345")
-                if bad_edit:
+                if bad_quality:
                     code = code.replace("# inventory count 037", "# altered comment")
                 chunks = [{"content": code}]
             elif "Call the read tool" in prompt:
@@ -67,7 +67,7 @@ def fixture(engine, bad_edit=False, context=204800):
                           {"tool_calls": [{"index": 0, "function": {"arguments": ':"fixture.txt"}'}}]}]
                 finish = "tool_calls"
             elif "exact value only" in prompt:
-                chunks = [{"content": "BB-CHECK-4821"}]
+                chunks = [{"reasoning_content": "Fixture reasoning"}] if bad_quality else [{"content": "BB-CHECK-4821"}]
             elif "Return keeper codes 1, 2 and 3" in prompt:
                 chunks = [{"content": "KALIN-437-BRAVO,NORD-892-DELTA,RIVER-516-OMEGA"}]
                 total = 1000512
@@ -107,6 +107,25 @@ class BenchmarksTest(unittest.TestCase):
     def cli(self, name, *args):
         return subprocess.run([sys.executable, ROOT / name, *args], text=True, capture_output=True, timeout=10)
 
+    def test_exact_check_describes_formatting_and_partial_output_without_accepting_them(self):
+        _, check = exact("    return value")
+        output = {"finish_reason": "stop", "tool_calls": []}
+        for text, failure in (("    return value\n", None), ("return value", "surrounding-whitespace"),
+                              (f"{FENCE}python\n    return value\n{FENCE}", "markdown-fence"),
+                              ("    return val", "partial-text"), ("    return value!", "extra-text")):
+            with self.subTest(failure=failure):
+                self.assertEqual(check({**output, "text": text}), failure)
+
+    def test_seppia_reports_the_required_drafter_before_requests(self):
+        with tempfile.TemporaryDirectory() as output, fixture("seppia", drafter="none") as (base, requests):
+            log = Path(output) / "benchmark.jsonl"
+            result = self.cli("run.py", "seppia-off", base, log, "--expect-drafter", "dflash2")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("expected drafter (dflash2)", result.stderr)
+            self.assertEqual(requests, [])
+            result = self.cli("run.py", "seppia-off", base, Path(output) / "correct.jsonl", "--expect-drafter", "none")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_strata_million_context_runs_a_three_position_check(self):
         with tempfile.TemporaryDirectory() as output, fixture("strata", context=1048576) as (base, requests):
             log = Path(output) / "strata-1m.jsonl"
@@ -128,7 +147,7 @@ class BenchmarksTest(unittest.TestCase):
             replay = path / "private.json"
             replay.write_text(json.dumps([{"messages": [{"role": "user", "content": "private fixture"}],
                                           "max_tokens": 32, "expected_text": "expected replay answer"}]))
-            with fixture("strata") as (base, a), fixture("seppia", bad_edit=True) as (variant, b):
+            with fixture("strata") as (base, a), fixture("seppia", bad_quality=True) as (variant, b):
                 settings = ("--rounds", "1", "--deep", "--replay", replay)
                 result = self.cli("run.py", "strata", base, baseline, *settings)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -138,11 +157,19 @@ class BenchmarksTest(unittest.TestCase):
             log = candidate.read_text(encoding="utf-8")
             self.assertNotIn("private fixture", log)
             self.assertNotIn("expected replay answer", log)
+            self.assertNotIn("Fixture reasoning", log)
+            rows = {row["kind"]: row for row in map(json.loads, log.splitlines())}
+            self.assertEqual(rows["edit-cold"]["quality_failure"], "different-text")
+            self.assertEqual(rows["edit-cold"]["requested_output_tokens"], 3600)
+            self.assertEqual(rows["tool-result"]["quality_failure"], "empty-text")
+            self.assertEqual(rows["tool-result"]["reasoning_chars"], len("Fixture reasoning"))
+            self.assertEqual(rows["tool-result"]["text_chars"], 0)
             report = self.cli("compare.py", baseline, candidate)
             self.assertEqual(report.returncode, 1, report.stderr)
-            self.assertIn("Кандидат не прошёл проверки: edit-cold, edit-warm", report.stdout)
+            self.assertIn("Кандидат не прошёл проверки: edit-cold, edit-warm, tool-result", report.stdout)
             self.assertIn("| tool-call | OK | OK |", report.stdout)
             self.assertIn("| recall-196k | OK | OK |", report.stdout)
+            self.assertIn("| tool-result | seppia | empty-text | stop | 128 / 128 | 0 / 17 |", report.stdout)
 
             changed = [json.loads(line) for line in log.splitlines()]
             changed[0]["plan"][-1]["check"] = "different expectation"
@@ -185,6 +212,32 @@ class BenchmarksTest(unittest.TestCase):
 
 
 class SameHostTests(unittest.TestCase):
+    def test_report_compares_each_variant_to_strata_and_isolates_drafting(self):
+        with patch("same_host.load_benchmark", side_effect=lambda path: path), patch("same_host.compare") as compare:
+            compare.side_effect = [True, False, True]
+            self.assertEqual(report(["strata", "seppia", "seppia-off"], 2), 0)
+            self.assertEqual([call.args for call in compare.call_args_list],
+                             [("strata", "seppia", 2), ("strata", "seppia-off", 2), ("seppia", "seppia-off")])
+            self.assertEqual(compare.call_args.kwargs, {"target": None})
+
+    def test_compare_drafting_uses_the_same_engines_but_separates_variant_attempts(self):
+        profiles = []
+
+        def run(workspace, profile, source, port, extras, args, manifest, attempt):
+            profiles.append((attempt["name"], profile, source, port, tuple(extras), attempt["drafting"]))
+            (workspace / f"{attempt['name']}.jsonl").write_text("mock result\n")
+
+        args = SimpleNamespace(resume=False)
+        inputs = {"schema": 1, "drafting": "compare"}
+        with tempfile.TemporaryDirectory() as output, patch("same_host.run_profile", side_effect=run), patch("same_host.wait_gpu_idle"):
+            results = benchmark_profiles(Path(output), args, inputs)
+            self.assertEqual([path.stem for path in results], ["strata", "seppia", "seppia-off"])
+        self.assertEqual([(label, profile, drafting) for label, profile, *_, drafting in profiles],
+                         [("strata", "strata", "dflash2"), ("seppia", "seppia", "dflash2"), ("seppia-off", "seppia", "off")])
+        self.assertEqual(profiles[1][1:3], profiles[2][1:3])
+        self.assertEqual(profiles[1][4], profiles[2][4])
+        self.assertNotEqual(profiles[1][3], profiles[2][3])
+
     def test_readiness_detects_a_background_model_exit(self):
         with tempfile.TemporaryDirectory() as output, patch("same_host.get") as health:
             engine = Path(output)

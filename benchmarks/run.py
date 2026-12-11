@@ -50,6 +50,7 @@ def stream(base, body, timeout=120):
                   headers={"Content-Type": "application/json"})
     first = None
     content = []
+    reasoning_chars = 0
     calls = {}
     usage = {}
     finish = None
@@ -71,10 +72,12 @@ def stream(base, body, timeout=120):
             for choice in chunk.get("choices", []):
                 delta = choice.get("delta") or {}
                 text = delta.get("content") or ""
-                if text or delta.get("reasoning_content") or delta.get("tool_calls"):
+                reasoning = delta.get("reasoning_content") or ""
+                if text or reasoning or delta.get("tool_calls"):
                     if first is None:
                         first = time.perf_counter() - start
                 content.append(text)
+                reasoning_chars += len(reasoning)
                 for part in delta.get("tool_calls") or []:
                     call = calls.setdefault(part["index"], {"name": "", "arguments": ""})
                     function = part.get("function") or {}
@@ -84,7 +87,7 @@ def stream(base, body, timeout=120):
     if not done or not finish:
         raise RuntimeError(f"Unfinished API stream: {finish=}, {done=}")
     return {"text":"".join(content),"tool_calls":list(calls.values()),"finish_reason":finish,
-            "sse_ttft_s":first,"wall_s":time.perf_counter()-start,"usage":usage}
+            "reasoning_chars":reasoning_chars,"sse_ttft_s":first,"wall_s":time.perf_counter()-start,"usage":usage}
 
 def read_engine(base, is_strata):
     if is_strata:
@@ -154,20 +157,40 @@ def tool_history(value, times=1):
 
 def exact(expected):
     expected = expected.rstrip("\r\n")
-    def verify(output):
-        return (output["finish_reason"] == "stop" and not output["tool_calls"] and
-                output["text"].rstrip("\r\n") == expected)
-    return sha256(expected.encode()).hexdigest(), verify
+    def failure(output):
+        if output["tool_calls"]:
+            return "unexpected-tool-call"
+        if output["finish_reason"] != "stop":
+            return "unexpected-finish"
+        text = output["text"].rstrip("\r\n")
+        if text == expected:
+            return None
+        if not text.strip():
+            return "empty-text"
+        if text.strip() == expected.strip():
+            return "surrounding-whitespace"
+        first, _, rest = text.partition("\n")
+        body, _, last = rest.rpartition("\n")
+        if first.startswith("```") and last == "```" and body.rstrip("\r\n") == expected:
+            return "markdown-fence"
+        if expected.startswith(text):
+            return "partial-text"
+        if text.startswith(expected):
+            return "extra-text"
+        return "different-text"
+    return sha256(expected.encode()).hexdigest(), failure
 
 
-def verify_tool_call(output):
+def tool_call_failure(output):
     calls = output["tool_calls"]
-    if output["finish_reason"] != "tool_calls" or len(calls) != 1 or calls[0]["name"] != "read":
-        return False
+    if output["finish_reason"] != "tool_calls":
+        return "unexpected-finish"
+    if len(calls) != 1 or calls[0]["name"] != "read":
+        return "unexpected-tool-call"
     try:
-        return json.loads(calls[0]["arguments"]) == {"path": "fixture.txt"}
+        return None if json.loads(calls[0]["arguments"]) == {"path": "fixture.txt"} else "different-tool-arguments"
     except ValueError:
-        return False
+        return "invalid-tool-json"
 
 
 def cases(rounds, deep, replays, context):
@@ -181,7 +204,7 @@ def cases(rounds, deep, replays, context):
     yield "edit-warm", None, edit, exact(expected)
     tool_options = {"tools": TOOLS, "tool_choice": "auto"}
     prompt = "Call the read tool once for fixture.txt. Do not invent its contents."
-    yield "tool-call", None, request_body(user(prompt), 128, tool_options), ("read-fixture-once", verify_tool_call)
+    yield "tool-call", None, request_body(user(prompt), 128, tool_options), ("read-fixture-once", tool_call_failure)
     messages = tool_history("The exact fixture value is BB-CHECK-4821.")
     messages[0]["content"] = "Read fixture.txt and return its exact value only. If the tool already returned the value, answer using that result."
     yield "tool-result", None, request_body(messages, 128, tool_options), exact("BB-CHECK-4821")
@@ -228,6 +251,8 @@ def execute(args, suite, engine, note):
     if engine == "seppia":
         status = get(args.base + "/v1/stats")
         metadata = {k: status.get(k) for k in ("kv", "prefill_chunk_tokens", "drafter", "gpu")}
+        if args.expect_drafter and (metadata["drafter"] or {}).get("kind") != args.expect_drafter:
+            raise RuntimeError(f"Seppia did not report the expected drafter ({args.expect_drafter})")
     elif not isinstance(get(args.base + "/metrics").get("requests"), list):
         raise RuntimeError("The Strata endpoint did not return request metrics")
     plan = [{"kind": label, "repeat": repeat, "input_sha256": sha256(canonical(body)).hexdigest(),
@@ -246,13 +271,16 @@ def execute(args, suite, engine, note):
         except (OSError, RuntimeError, ValueError, KeyError) as error:
             note({"kind": "error", "case": key, "error": type(error).__name__})
             raise RuntimeError(f"Request {key['kind']} failed ({error}).") from None
-        correct = quality[1](output) if quality else None
+        failure = quality[1](output) if quality else None
         minimum = MIN_RECALL_TOKENS.get(key["kind"])
-        if minimum is not None:
-            correct = correct and minimum <= data["prompt_tokens"] <= args.context - body["max_tokens"]
-        row = {**key, **data, "correct": correct, "finish": output["finish_reason"],
+        if minimum is not None and not minimum <= data["prompt_tokens"] <= args.context - body["max_tokens"]:
+            failure = "prompt-length-out-of-range"
+        row = {**key, **data, "correct": failure is None if quality else None, "finish": output["finish_reason"],
                "sse_ttft_s": output["sse_ttft_s"], "wall_s": output["wall_s"],
-               "usage_completion": output["usage"].get("completion_tokens")}
+               "usage_completion": output["usage"].get("completion_tokens"), "requested_output_tokens": body["max_tokens"]}
+        if failure is not None:
+            row.update(quality_failure=failure, text_chars=len(output["text"]),
+                       reasoning_chars=output["reasoning_chars"], tool_calls=len(output["tool_calls"]))
         note(row)
         rows.append(row)
 
@@ -273,6 +301,7 @@ def main():
     parser.add_argument("base")
     parser.add_argument("log", type=Path)
     parser.add_argument("--engine", choices=("strata", "seppia"))
+    parser.add_argument("--expect-drafter", choices=("dflash2", "none"), help="Verify the active Seppia drafter before measuring.")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--context", type=int, choices=CONTEXTS, default=204800)
     parser.add_argument("--timeout", type=int, default=120)
@@ -292,6 +321,8 @@ def main():
         parser.error("The 1M RentGPU Fast profile requires Strata.")
     if args.guard and engine != "seppia":
         parser.error("--guard is specific to Seppia")
+    if args.expect_drafter and engine != "seppia":
+        parser.error("--expect-drafter is specific to Seppia")
     try:
         replays = load_replays(args.replay, args.context) if args.replay else []
         suite = list(cases(args.rounds, args.deep, replays, args.context))

@@ -51,18 +51,28 @@ def compare(baseline, candidate, target):
     print("| Контроль | Базовый | Кандидат | Время, с | Вход, токенов | Переиспользовано |")
     print("| --- | --- | --- | ---: | ---: | ---: |")
     failed = []
+    diagnostics = []
     for old, new in zip(before, after):
         if old["correct"] is None:
             continue
         name = f"{old['kind']} #{old['repeat']}" if old["repeat"] is not None else old["kind"]
         if not new["correct"]:
             failed.append(name)
+        for sample in (old, new):
+            if sample.get("quality_failure"):
+                diagnostics.append((name, sample))
         status = {True: "OK", False: "Ошибка"}
         print(f"| {name} | {status[old['correct']]} | {status[new['correct']]} | "
               f"{old['wall_s']:.2f} → {new['wall_s']:.2f} | {old['prompt_tokens']} → {new['prompt_tokens']} | "
               f"{old['reused']} → {new['reused']} |")
     if failed:
         print("\nКандидат не прошёл проверки: " + ", ".join(failed))
+    if diagnostics:
+        print("\n| Контроль | Профиль | Расхождение | Завершение | Токены / лимит | Символов в ответе / рассуждении |")
+        print("| --- | --- | --- | --- | ---: | ---: |")
+        for name, row in diagnostics:
+            print(f"| {name} | {row['profile']} | {row['quality_failure']} | {row['finish']} | "
+                  f"{row['generated']} / {row['requested_output_tokens']} | {row['text_chars']} / {row['reasoning_chars']} |")
 
     target_speedup = overall
     replays = [(old, new) for old, new in zip(before, after) if old["kind"] == "replay"]
