@@ -1,9 +1,12 @@
 """Compare Strata and Seppia sequentially on an already rented Linux RTX 4090."""
 
 import argparse
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import csv
+import fcntl
+from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -14,7 +17,8 @@ import sys
 import tempfile
 import time
 
-from run import MODEL, get
+from compare import load as load_benchmark
+from run import MODEL, get, load_replays
 
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +28,8 @@ PROFILES = (
     ("strata", "strata", 8098, ("profile.json",)),
     ("seppia", "cloud", 8099, ("range-download.py", "shard-sizes.txt", "runtime.sha256")),
 )
+LAUNCH_FILES = ("setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh")
+MANIFEST = "host.json"
 
 
 def gpu_snapshot():
@@ -74,9 +80,12 @@ def process_group(command, cwd, out=None):
         process.wait(timeout=5)
 
 
-def wait_ready(process, base):
+def wait_ready(process, base, engine):
+    failure = engine / "serve.failed"
     end = time.monotonic() + 360
     while time.monotonic() < end:
+        if failure.is_file():
+            raise RuntimeError(f"The model exited before readiness. Check {failure} and {engine / 'logs'}.")
         if process.poll() is not None:
             raise RuntimeError("The model launch command exited. Check launch.log.")
         with suppress(OSError, ValueError):
@@ -93,62 +102,158 @@ def check_status(command, process, timeout=None):
         raise subprocess.CalledProcessError(status, command)
 
 
-def run_profile(workspace, profile, source, port, extras, args):
-    engine = workspace / profile
-    engine.mkdir()
-    files = ("setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", *extras)
-    for file in files:
-        shutil.copyfile(REPO / source / file, engine / file)
-    shutil.copyfile(REPO / "shared-weights.sh", engine / "shared-weights.sh")
-    print(f"Preparing {profile}: {engine / 'prepare.log'}", flush=True)
-    prepare = ["bash", "./prepare-cloud.sh", args.drafting]
-    with (engine / "prepare.log").open("x") as log, process_group(prepare, engine, log) as process:
-        check_status(prepare, process, timeout=36 * 60)
+def file_hash(path):
+    return sha256(path.read_bytes()).hexdigest()
 
-    wait_gpu_idle(timeout=0)
+
+def input_fingerprint(args, gpu):
+    paths = [REPO / "shared-weights.sh", HERE / "same_host.py", HERE / "run.py", HERE / "compare.py"]
+    for _, source, _, extras in PROFILES:
+        paths.extend(REPO / source / file for file in (*LAUNCH_FILES, *extras))
+    files = {path.relative_to(REPO).as_posix(): file_hash(path) for path in paths}
+    replay_hash = file_hash(args.replay) if args.replay else None
+    return {"schema": 1, **gpu, "context": CONTEXT, "drafting": args.drafting,
+            "sources": files, "replay_sha256": replay_hash}
+
+
+def save_manifest(workspace, manifest):
+    temporary = workspace / f"{MANIFEST}.part"
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(workspace / MANIFEST)
+
+
+@contextmanager
+def measure_stage(workspace, manifest, attempt, stage):
+    attempt["stage"] = stage
+    save_manifest(workspace, manifest)
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        attempt["seconds"][stage] = round(time.monotonic() - started, 3)
+        save_manifest(workspace, manifest)
+
+
+def run_profile(workspace, profile, source, port, extras, args, manifest, attempt):
+    name = attempt["name"]
+    engine = workspace / name
+    prepare = ["bash", "./prepare-cloud.sh", args.drafting]
+    with measure_stage(workspace, manifest, attempt, "prepare"):
+        engine.mkdir()
+        for file in (*LAUNCH_FILES, *extras):
+            shutil.copyfile(REPO / source / file, engine / file)
+        shutil.copyfile(REPO / "shared-weights.sh", engine / "shared-weights.sh")
+        print(f"Preparing {profile}: {engine / 'prepare.log'}", flush=True)
+        with (engine / "prepare.log").open("x") as log, process_group(prepare, engine, log) as process:
+            check_status(prepare, process, timeout=36 * 60)
+
     start = ["./start-cloud.sh"]
     if profile == "seppia":
         start.append(str(port))
     start += [str(CONTEXT), args.drafting]
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", port))
     base = f"http://127.0.0.1:{port}"
+    result = workspace / f"{name}.jsonl"
     # Keep the process-group leader alive after the launcher backgrounds the model.
     command = ["bash", "-c", 'bash "$@" && exec sleep infinity', "rentgpu-benchmark", *start]
-    with (engine / "launch.log").open("x") as log, process_group(command, engine, log) as process:
-        print(f"Waiting for {profile} on {base}", flush=True)
-        wait_ready(process, base)
-        bench = [sys.executable, str(HERE / "run.py"), profile, base, str(workspace / f"{profile}.jsonl"),
+    with ExitStack() as model:
+        with measure_stage(workspace, manifest, attempt, "readiness"):
+            wait_gpu_idle(timeout=0)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", port))
+            log = model.enter_context((engine / "launch.log").open("x"))
+            process = model.enter_context(process_group(command, engine, log))
+            print(f"Waiting for {profile} on {base}", flush=True)
+            wait_ready(process, base, engine)
+        bench = [sys.executable, str(HERE / "run.py"), profile, base, str(result),
                  "--context", str(CONTEXT), "--deep", "--timeout", "300"]
         if args.replay:
             bench += ["--replay", str(args.replay)]
-        subprocess.run(bench, cwd=engine, check=True)
-    wait_gpu_idle()
+        with measure_stage(workspace, manifest, attempt, "benchmark"):
+            with process_group(bench, engine) as measurement:
+                check_status(bench, measurement)
+            load_benchmark(result)
+        with measure_stage(workspace, manifest, attempt, "gpu_idle"):
+            model.close()
+            wait_gpu_idle()
+
+
+def benchmark_profiles(workspace, args, inputs):
+    manifest_path = workspace / MANIFEST
+    if args.resume:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if (not isinstance(manifest, dict) or not isinstance(manifest.get("profiles"), dict)
+                or any(manifest.get(key) != value for key, value in inputs.items())):
+            raise ValueError("Resume requires the same GPU, driver, source files, drafting mode and replay inputs.")
+    else:
+        manifest = {**inputs, "profiles": {}}
+        save_manifest(workspace, manifest)
+
+    results = []
+    for profile, source, port, extras in PROFILES:
+        attempts = manifest["profiles"].setdefault(profile, [])
+        if not isinstance(attempts, list) or not all(isinstance(attempt, dict) for attempt in attempts):
+            raise ValueError(f"Invalid benchmark history for {profile}.")
+        if attempts and attempts[-1].get("status") == "complete":
+            last_name = profile if len(attempts) == 1 else f"{profile}-{len(attempts)}"
+            previous = workspace / f"{last_name}.jsonl"
+            try:
+                valid = file_hash(previous) == attempts[-1].get("result_sha256")
+            except OSError:
+                valid = False
+            if valid:
+                print(f"Reusing completed {profile} benchmark: {previous}", flush=True)
+                results.append(previous)
+                continue
+            print(f"Previous {profile} log changed or is unavailable. Starting another attempt.", flush=True)
+
+        wait_gpu_idle(timeout=0)
+        name = f"{profile}-{len(attempts) + 1}" if attempts else profile
+        attempt = {"name": name, "status": "running", "stage": "init", "seconds": {}}
+        attempts.append(attempt)
+        result = workspace / f"{name}.jsonl"
+        try:
+            run_profile(workspace, profile, source, port, extras, args, manifest, attempt)
+            attempt["result_sha256"] = file_hash(result)
+        except (KeyboardInterrupt, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            attempt["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            attempt["error"] = type(error).__name__
+            save_manifest(workspace, manifest)
+            raise
+        attempt["status"] = "complete"
+        save_manifest(workspace, manifest)
+        results.append(result)
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path("/workspace"))
+    parser.add_argument("--resume", type=Path, help="Continue an existing rentgpu-ab-* run on the same host.")
     parser.add_argument("--drafting", choices=("dflash2", "off"), default="dflash2")
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--min-speedup", type=float, default=2)
     args = parser.parse_args()
-    if not sys.platform.startswith("linux") or args.min_speedup <= 0:
+    if not sys.platform.startswith("linux") or not math.isfinite(args.min_speedup) or args.min_speedup <= 0:
         parser.error("Use a dedicated Linux host and a positive speedup target.")
     try:
         if args.replay:
             args.replay = args.replay.resolve(strict=True)
-        gpu = gpu_snapshot()
+            load_replays(args.replay, CONTEXT)
+        inputs = input_fingerprint(args, gpu_snapshot())
         wait_gpu_idle(timeout=0)
-        workspace = Path(tempfile.mkdtemp(prefix="rentgpu-ab-", dir=args.workspace.resolve(strict=True)))
+        workspace = (args.resume.resolve(strict=True) if args.resume else
+                     Path(tempfile.mkdtemp(prefix="rentgpu-ab-", dir=args.workspace.resolve(strict=True))))
         print(f"Benchmark logs and temporary weights: {workspace}", flush=True)
-        (workspace / "host.json").write_text(json.dumps({**gpu, "context": CONTEXT, "drafting": args.drafting}) + "\n")
-        for profile in PROFILES:
-            run_profile(workspace, *profile, args)
-        compare = [sys.executable, str(HERE / "compare.py"), str(workspace / "strata.jsonl"),
-                   str(workspace / "seppia.jsonl"), "--min-speedup", str(args.min_speedup)]
-        return subprocess.run(compare, check=False).returncode
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        with (workspace / ".benchmark.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Another benchmark is running in this directory.") from None
+            baseline, candidate = benchmark_profiles(workspace, args, inputs)
+            compare = [sys.executable, str(HERE / "compare.py"), str(baseline), str(candidate),
+                       "--min-speedup", str(args.min_speedup)]
+            return subprocess.run(compare, check=False).returncode
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
     except KeyboardInterrupt:
         parser.exit(130, "Benchmark interrupted. Model processes were stopped.\n")

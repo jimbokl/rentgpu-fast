@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from run import MODEL
-from same_host import process_group
+from same_host import benchmark_profiles, measure_stage, process_group, wait_ready
 
 
 ROOT = Path(__file__).resolve().parent
@@ -184,6 +185,52 @@ class BenchmarksTest(unittest.TestCase):
 
 
 class SameHostTests(unittest.TestCase):
+    def test_readiness_detects_a_background_model_exit(self):
+        with tempfile.TemporaryDirectory() as output, patch("same_host.get") as health:
+            engine = Path(output)
+            (engine / "serve.failed").write_text("mock engine crashed\n")
+            live_wrapper = SimpleNamespace(poll=lambda: None)
+            with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+                wait_ready(live_wrapper, "http://127.0.0.1:8098", engine)
+            health.assert_not_called()
+
+    def test_failed_comparison_resumes_on_the_same_inputs_and_reuses_intact_results(self):
+        inputs = {"schema": 1, "uuid": "GPU-fixture", "drafting": "off", "replay_sha256": "fixture"}
+        attempts = []
+
+        def run(workspace, profile, _source, _port, _extras, _args, manifest, attempt):
+            name = attempt["name"]
+            attempts.append(name)
+            with measure_stage(workspace, manifest, attempt, "prepare"):
+                if name == "seppia":
+                    raise RuntimeError("initial preparation failed")
+            with measure_stage(workspace, manifest, attempt, "benchmark"):
+                (workspace / f"{name}.jsonl").write_text(f"fixture result for {profile}\n")
+
+        with tempfile.TemporaryDirectory() as output, patch("same_host.run_profile", side_effect=run), patch("same_host.wait_gpu_idle"):
+            workspace = Path(output)
+            with self.assertRaisesRegex(RuntimeError, "initial preparation failed"):
+                benchmark_profiles(workspace, SimpleNamespace(resume=False), inputs)
+            manifest = json.loads((workspace / "host.json").read_text())
+            self.assertEqual(manifest["profiles"]["strata"][0]["status"], "complete")
+            failed = manifest["profiles"]["seppia"][0]
+            self.assertEqual((failed["status"], failed["stage"], failed["error"]), ("failed", "prepare", "RuntimeError"))
+            self.assertIn("prepare", failed["seconds"])
+
+            resume = SimpleNamespace(resume=True)
+            with self.assertRaisesRegex(ValueError, "Resume requires the same GPU"):
+                benchmark_profiles(workspace, resume, {**inputs, "uuid": "other-GPU"})
+            self.assertEqual(attempts, ["strata", "seppia"])
+
+            first, second = benchmark_profiles(workspace, resume, inputs)
+            self.assertEqual((first.name, second.name), ("strata.jsonl", "seppia-2.jsonl"))
+            self.assertEqual(attempts, ["strata", "seppia", "seppia-2"])
+
+            first.write_text("changed since the run\n")
+            first, second = benchmark_profiles(workspace, resume, inputs)
+            self.assertEqual((first.name, second.name), ("strata-2.jsonl", "seppia-2.jsonl"))
+            self.assertEqual(attempts, ["strata", "seppia", "seppia-2", "strata-2"])
+
     def test_teardown_retries_darwin_probe_while_the_process_exits(self):
         killpg = os.killpg
         first_probe_failed = False
