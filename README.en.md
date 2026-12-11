@@ -26,6 +26,8 @@ To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with 
 
 For OpenCode Console models such as Muse, select the built-in **opencode** provider in BB. It reads the catalog from your regular OpenCode CLI installation. [OpenCode Console catalog](https://opencode.ai/docs/console/models/)
 
+To check a fresh clone, run `npm ci` and `npm run check` with Node.js 24, npm, and Python 3. This runs TypeScript checks, rental and runtime tests with fixtures, and the benchmark tests without renting a GPU. [Live acceptance checklist](benchmarks/ACCEPTANCE.md)
+
 The rental balance appears at the top of the panel and in its chat tab. It refreshes once on plugin startup and about every 30 seconds during a rental, pausing after two consecutive checks with the same balance. A new rental or a manual refresh that finds a change resumes polling. The panel reads the balance when you click **Обновить**, check the price, or after a confirmed stop. It also shows decode speed, time to first token, API-reported input and output tokens, request counts, provider-reported rental and transfer charges, and GPU power, utilization, temperature and VRAM. GPU energy is estimated over intervals with readings. [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/)
 
 Strata Wide‑64 is the default. Seppia is an experimental choice with a prebuilt CUDA 12.8 runtime, an API readiness check and protection against repeated tool calls. The benchmark measured 342.2 tokens/s across nine short requests and about 592 tokens/s on new code. Quality regressions in working prompts still need investigation before switching the default. [Benchmarks](benchmarks/README.md) · [Release](https://github.com/jimbokl/rentgpu-fast/releases/tag/v0.1.0)

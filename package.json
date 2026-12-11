@@ -3,6 +3,7 @@
   "version": "0.4.2",
   "type": "module",
   "scripts": {
+    "check": "tsc --noEmit && npm test && python3 -m unittest discover -s benchmarks",
     "test": "node --experimental-test-module-mocks --test tests/*.test.mjs"
   },
   "engines": {
@@ -24,8 +25,10 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
+    "hono": "4.12.29",
     "typescript": "^5.7.0"
   }
 }
