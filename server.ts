@@ -130,6 +130,7 @@ const statusSchema = z.object({
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
+  downloadMbps: z.number().positive().nullable(), downloadEtaSeconds: z.number().int().nonnegative().nullable(),
   serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
   balanceRub: z.number().nullable(), balanceCheckedAt: z.number().nullable(), balanceUnavailable: z.boolean(),
   hourlyAmount: z.number().nullable(), costAmount: z.number().nullable(), trafficAmount: z.number().nullable(), balanceAmount: z.number().nullable(),
@@ -295,7 +296,17 @@ export default async function plugin(bb: BbPluginApi) {
   let healthFailures = 0;
   let connecting: Promise<void> | null = null;
   let setupMessage: string | null = null;
-  let download: number | null = null;
+  let download: { bytes: number; progressAt: number; bytesPerSecond: number | null } | null = null;
+  const downloadStallAfter = 60_000;
+  function trackDownload(bytes: number, now = Date.now()) {
+    if (!download || bytes < download.bytes || now - download.progressAt >= downloadStallAfter) {
+      download = { bytes, progressAt: now, bytesPerSecond: null };
+    } else if (bytes > download.bytes && now > download.progressAt) {
+      const rate = (bytes - download.bytes) * 1000 / (now - download.progressAt);
+      const bytesPerSecond = download.bytesPerSecond == null ? rate : download.bytesPerSecond * 0.6 + rate * 0.4;
+      download = { bytes, progressAt: now, bytesPerSecond };
+    }
+  }
   let metrics: z.infer<typeof metricsSchema> | null = null;
   let lastMetricsAt = 0;
   let gpuMetrics = meter?.gpu ?? null;
@@ -449,13 +460,19 @@ export default async function plugin(bb: BbPluginApi) {
     const { currency, dashboard, tokenSettings } = profile();
     const rubles = currency === "RUB";
     const balanceAmount = invalidToken ? null : balance?.amount ?? null;
+    const bytesPerSecond = download && download.bytes < weightsBytes && Date.now() - download.progressAt < downloadStallAfter
+      ? download.bytesPerSecond : null;
     return {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
       engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
-      canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
+      canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
+      download: download ? download.bytes / weightsBytes : null,
+      downloadMbps: bytesPerSecond == null ? null : bytesPerSecond * 8 / 1e6,
+      downloadEtaSeconds: bytesPerSecond == null || !download ? null : Math.ceil((weightsBytes - download.bytes) / bytesPerSecond),
+      serverId: rental?.id ?? displayedInstance?.id ?? null,
       hourlyRub: rubles ? displayedInstance?.hourly ?? null : null, costRub: rubles ? displayedInstance?.cost ?? null : null,
       trafficRub: rubles ? displayedInstance?.traffic ?? null : null, balanceRub: rubles ? balanceAmount : null,
       hourlyAmount: displayedInstance?.hourly ?? null, costAmount: displayedInstance?.cost ?? null,
@@ -515,8 +532,9 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (stage !== "ready" && !retryStrata) {
             if (!signal.aborted) {
-              const bytes = Math.min(Number(received) || 0, weightsBytes);
-              download = stage === "preparing" ? bytes / weightsBytes : null;
+              const bytes = /^\d+$/.test(received ?? "") ? Math.min(Number(received), weightsBytes) : 0;
+              if (stage === "preparing") trackDownload(bytes);
+              else download = null;
               if (stage === "failed") setupFailure = "Qwen завершила подготовку с ошибкой. Аренда останавливается.";
               else if (stage === "serve-failed") setupFailure = "Движок Qwen завершился с ошибкой. Аренда останавливается.";
               else if (bytes >= weightsBytes) setupMessage = "Основные веса скачаны. Движок завершает подготовку.";

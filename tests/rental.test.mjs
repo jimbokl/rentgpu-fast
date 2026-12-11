@@ -419,6 +419,26 @@ test("uses the draft-free transfer estimate for a cold start and stops after a l
   assert.deepEqual(state.releases, [{ id: 33, save: false }]);
 });
 
+test("estimates download time from observed weight growth and drops a stale estimate", async t => {
+  const { actions, tick } = await fixture(t);
+  state.setupStage = "preparing 1000000000";
+  await actions.start(null);
+  await tick();
+  assert.ok(actions.status().download > 0);
+  assert.equal(actions.status().downloadEtaSeconds, null);
+  state.setupStage = "preparing 2000000000";
+  await tick(20_000);
+  assert.equal(actions.status().downloadMbps, 400);
+  assert.equal(actions.status().downloadEtaSeconds, 578);
+  await tick(61_000);
+  assert.equal(actions.status().downloadEtaSeconds, null);
+  assert.equal(actions.status().downloadMbps, null);
+  state.setupStage = "preparing 30881001760";
+  await tick(20_000);
+  assert.equal(actions.status().download, 1);
+  assert.equal(actions.status().downloadEtaSeconds, null);
+});
+
 test("checks balance once when off, refreshes on demand, and keeps the last amount after a transient failure", async t => {
   const { actions, tick } = await fixture(t);
   assert.equal(actions.status().balanceRub, 100);
