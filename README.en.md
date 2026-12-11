@@ -18,7 +18,7 @@ cd rentgpu-fast
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
-The estimate includes one hour of GPU and disk plus transfer for about 30.88 GB of model weights. Enabling DFlash2 adds 0.79 GB of draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
+Use **План спринтов** to set work time, setup time, and sessions per week. The quote ranks offers by GPU and disk for the planned session, including transfer for about 30.88 GB of model weights at every cold start. Enabling DFlash2 adds 0.79 GB of draft weights. The monthly estimate uses 52 weeks per year. Additional downloads may cost extra. The plugin rechecks the catalog and first-hour budget on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
 Vast.ai is experimental. Its public catalog quotes in USD without an API key. The stop button deletes the instance created by RentGPU Fast and its temporary disk. The catalog was verified against the live API. Launch and confirmed deletion were tested with API fixtures. [Vast.ai API](https://vast.ai/developers/api)
 

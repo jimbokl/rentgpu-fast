@@ -10,7 +10,7 @@ import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { contextWindows, defaultGeneration, generationSchema, supportsContext, withContext, type Generation } from "./generation.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
-import { defaultProvider, providerProfiles, providerSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
+import { defaultProvider, defaultRentalPlan, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
 import { vast } from "./vast.ts";
 
 const run = promisify(execFile);
@@ -42,6 +42,7 @@ const meterKey = "rental-meter";
 const optionsKey = "generation-options";
 const gpuModelKey = "gpu-model";
 const providerKey = "rental-provider";
+const planKey = "rental-plan";
 type Drafting = "dflash2" | "off";
 const inspectSetup = (remoteDir: string, drafting: Drafting) => `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
@@ -70,6 +71,8 @@ const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.
 const preflightOptions = rebuildSchema.extend({ dflash: z.boolean().optional() });
 const preflightSchema = z.object({
   provider: providerSchema,
+  plan: rentalPlanSchema,
+  estimate: z.object({ session: z.number(), month: z.number(), coversSession: z.boolean().nullable() }).nullable(),
   offer: z.object({
     id: z.number(), hourly: z.number(), diskHourly: z.number(), networkMbps: z.number(),
     trafficRate: z.number(), downloadGb: z.number(), download: z.number(), firstHour: z.number(),
@@ -93,7 +96,7 @@ const meterSchema = z.object({ id: z.number().int().positive(), provider: provid
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
-  provider: providerSchema, currency: z.enum(["RUB", "USD"]),
+  provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
@@ -111,6 +114,7 @@ export const rpcContract = defineRpcContract({
   configure_vast: { input: vastKeySchema, output: statusSchema },
   set_provider: { input: providerSchema, output: statusSchema },
   set_gpu: { input: gpuModelSchema, output: statusSchema },
+  set_plan: { input: rentalPlanSchema, output: statusSchema },
   set_context: { input: z.literal(contextWindows), output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
@@ -215,6 +219,7 @@ export default async function plugin(bb: BbPluginApi) {
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
   let selectedGpu = gpuModelSchema.safeParse(await bb.storage.kv.get(gpuModelKey)).data ?? defaultGpu;
   let selectedProvider = providerSchema.safeParse(await bb.storage.kv.get(providerKey)).data ?? defaultProvider;
+  let plan = rentalPlanSchema.safeParse(await bb.storage.kv.get(planKey)).data ?? defaultRentalPlan;
   const canUseStrata = await access(`${engineFiles.strata.local}/profile.json`).then(() => true, () => false);
   const old = z.object({ port: z.number().int().min(1).max(65535), url: z.string() }).safeParse(await bb.storage.kv.get("hour-slot"));
   const oldId = old.success ? /^https:\/\/teraferma\.io\/kabinet\/#server\/(\d{1,12})$/.exec(old.data.url)?.[1] : undefined;
@@ -368,7 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
     const rubles = currency === "RUB";
     const balanceAmount = invalidToken ? null : balance?.amount ?? null;
     return {
-      configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency,
+      configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
       engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
@@ -692,9 +697,10 @@ export default async function plugin(bb: BbPluginApi) {
     const client = publicQuote ? clientFor("vast") : api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
     const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
+    const billedHours = (plan.workMinutes + plan.setupMinutes) / 60;
     const [existing, catalog, account, sshKeySet] = await Promise.all([
       publicQuote ? [] : client.list(),
-      client.compatibleOffers(gpu, diskGb, minMbps, downloadGb),
+      client.compatibleOffers(gpu, diskGb, minMbps, downloadGb, billedHours),
       publicQuote ? null : readAccount(),
       publicQuote ? undefined : client.verifySshKey?.(),
     ]);
@@ -710,11 +716,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
     const best = (publicQuote ? offers[0] : affordable[0]) ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
     const firstHour = costForFirstHour(best);
+    const session = billedHours * best.hourly + best.download;
     const estimate = rubles ? `${Math.ceil(firstHour)} ₽` : `$${(Math.ceil(firstHour * 100) / 100).toFixed(2)}`;
     const problem = publicQuote ? "Котировка из каталога. Подключите аккаунт Vast.ai перед запуском."
       : affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${estimate} на балансе.`;
     return { client, engine, minMbps, affordable, preview: {
-      provider: providerId(),
+      provider: providerId(), plan,
+      estimate: { session, month: session * plan.sessionsPerWeek * 52 / 12, coversSession: account ? account.balance >= session : null },
       offer: { id: best.id, hourly: best.hourly, diskHourly: best.diskHourly, networkMbps: best.networkMbps,
         trafficRate: best.trafficRate, downloadGb, download: best.download, firstHour, checkedAt: Date.now(),
         ...(rubles && { hourlyRub: best.hourly, diskHourlyRub: best.diskHourly, downloadRub: best.download, firstHourRub: firstHour }) },
@@ -820,13 +828,19 @@ export default async function plugin(bb: BbPluginApi) {
       selectedGpu = gpu;
       message = null;
     }),
+    set_plan: value => safely(async () => {
+      if (rental || legacyId) throw new Error("План спринтов можно изменить между арендами.");
+      await bb.storage.kv.set(planKey, value);
+      plan = value;
+      message = null;
+    }),
     set_context: context => safely(() => saveGeneration(withContext(generation, context))),
     generation: value => safely(() => saveGeneration(value)),
     preflight: options => exclusive(async () => {
       try { return (await prepareStart(options, { ...generation, dflash: options?.dflash ?? generation.dflash }, selectedGpu, undefined, true)).preview; }
       catch (error) {
         if (authError(error)) invalidToken = true;
-        return { provider: providerId(), offer: null, problem: describe(error) };
+        return { provider: providerId(), offer: null, plan, estimate: null, problem: describe(error) };
       }
     }),
     start: options => safely(() => start(options)),

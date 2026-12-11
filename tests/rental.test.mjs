@@ -155,6 +155,8 @@ test("quotes Vast in USD without a key, then runs the managed SSH and confirmed 
   assert.equal(quote.provider, "vast");
   assert.equal(quote.offer.hourly, 0.45);
   assert.equal(quote.offer.firstHour, 0.45 + 0.01 * quote.offer.downloadGb);
+  assert.equal(quote.estimate.session, 4 * 0.45 + 0.01 * quote.offer.downloadGb);
+  assert.equal(quote.estimate.coversSession, null);
   assert.equal(quote.offer.hourlyRub, undefined);
   assert.match(quote.problem, /Подключите аккаунт/);
   assert.equal(state.vastLabel, null);
@@ -237,6 +239,36 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   await actions.start(null);
   assert.equal(state.startCount, 1);
   assert.equal(memory.get("managed-rental").offerId, updated.offer.id);
+});
+
+test("ranks a two-hour sprint by total cost and uses the same saved plan at launch", async t => {
+  const { actions, memory } = await fixture(t);
+  state.offers.push({ ...offer, id: 76, price: 42, net_down: 1200, traffic_rub: 0 });
+  assert.equal((await actions.preflight(null)).offer.id, 71);
+
+  const plan = { workMinutes: 120, setupMinutes: 10, sessionsPerWeek: 5 };
+  const saved = await actions.set_plan(plan);
+  assert.deepEqual(saved.plan, plan);
+  assert.deepEqual(memory.get("rental-plan"), plan);
+  const quote = await actions.preflight(null);
+  assert.equal(quote.offer.id, 76);
+  assert.equal(quote.offer.firstHour, 52);
+  assert.deepEqual(quote.plan, plan);
+  const session = 52 * 130 / 60;
+  assert.ok(Math.abs(quote.estimate.session - session) < 1e-10);
+  assert.ok(Math.abs(quote.estimate.month - session * 5 * 52 / 12) < 1e-10);
+  assert.equal(quote.estimate.coversSession, false);
+  assert.equal(quote.problem, null);
+  assert.equal(state.startCount, 0);
+
+  state.balance = 200;
+  state.offerId = 76;
+  await actions.start(null);
+  assert.equal(state.startCount, 1);
+  assert.equal(memory.get("managed-rental").offerId, quote.offer.id);
+  const locked = await actions.set_plan({ ...plan, workMinutes: 240 });
+  assert.match(locked.message, /между арендами/);
+  assert.deepEqual(locked.plan, plan);
 });
 
 test("uses the draft-free transfer estimate for a cold start and stops after a launch failure", async t => {

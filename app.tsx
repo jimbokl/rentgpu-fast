@@ -3,7 +3,7 @@ import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { contextWindows, longStrataContext, supportsContext, withContext } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
-import { providerProfiles, providerSchema, type RentalProviderId } from "./rental-provider";
+import { providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
@@ -30,6 +30,11 @@ function countdown(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
+function durationLabel(minutes: number) {
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return hours && remainder ? `${hours} ч ${remainder} мин` : hours ? `${hours} ч` : `${remainder} мин`;
+}
 
 function useRentalStatus() {
   const rpc = useRpc<typeof rpcContract>();
@@ -51,17 +56,32 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [engine, setEngine] = useState<"seppia" | "strata">("strata");
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
+  const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "preflight" | "refresh_balance" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "refresh_balance" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
   const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
+  const plan = draftPlan ?? status?.plan;
   async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
+      if (draftPlan && (action === "set_plan" || action === "preflight" || action === "start")) {
+        const checked = rentalPlanSchema.safeParse(draftPlan);
+        if (!checked.success) {
+          setError("Укажите положительную длительность работы, время подготовки от 0 и число спринтов от 1.");
+          return;
+        }
+        setPreflight(null);
+        const next = await rpc.call("set_plan", checked.data);
+        setStatus(next);
+        if (next.message) return;
+        setDraftPlan(null);
+      }
+      if (action === "set_plan") return;
       if (action === "preflight") {
         setPreflight(null);
         setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: draft?.dflash ?? status?.generation.dflash }));
@@ -176,6 +196,32 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     </div>}
     {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
     {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна 1M выберите Strata. Профиль Seppia поддерживает окна до 200K.</p>}
+    {status?.phase === "off" && plan && (
+      <details className="mt-4 rounded-md border border-border p-3 text-sm">
+        <summary className="cursor-pointer font-medium">План спринтов · {durationLabel(plan.workMinutes)} × {tokens.format(plan.sessionsPerWeek)} в неделю</summary>
+        <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("set_plan"); }}>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {([
+              ["workMinutes", "Работа, мин", 1],
+              ["setupMinutes", "Подготовка, мин", 0],
+              ["sessionsPerWeek", "Спринтов в неделю", 1],
+            ] as const).map(([field, label, min]) => (
+              <label key={field}>{label}
+                <input className={control} type="number" min={min} step="1" value={plan[field]} required disabled={Boolean(busy)} onChange={event => {
+                  setDraftPlan({ ...plan, [field]: Number(event.target.value) });
+                  setPreflight(null);
+                }} />
+              </label>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">План используется при подборе и расчёте цены. Остановка управляется отдельно.</p>
+          <div className="mt-3 flex gap-2">
+            <button type="submit" className={button} disabled={!draftPlan || Boolean(busy)}>Сохранить план</button>
+            {draftPlan && <button type="button" className={button} disabled={Boolean(busy)} onClick={() => setDraftPlan(null)}>Отменить правки</button>}
+          </div>
+        </form>
+      </details>
+    )}
     <div className="my-5 flex flex-wrap gap-2">
       <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>
       {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
@@ -184,11 +230,17 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     </div>
     {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
       {preflight.offer && <>
-        <p className="font-medium">Первый час и загрузка весов ≈ {formatMoney.format(preflight.offer.firstHour)}</p>
+        {preflight.estimate && <>
+          <p className="font-medium">Спринт ≈ {formatMoney.format(preflight.estimate.session)} · средний месяц ≈ {formatMoney.format(preflight.estimate.month)}</p>
+          <p className="mt-1 text-muted-foreground">{durationLabel(preflight.plan.workMinutes)} работы{preflight.plan.setupMinutes > 0 ? ` + ${durationLabel(preflight.plan.setupMinutes)} подготовки` : ""} · {tokens.format(preflight.plan.sessionsPerWeek)} в неделю</p>
+        </>}
+        <p className="mt-1 text-muted-foreground">Первый час и загрузка весов ≈ {formatMoney.format(preflight.offer.firstHour)}</p>
         <p className="mt-1 text-muted-foreground">{formatMoney.format(preflight.offer.hourly)}/ч с диском · {formatMoney.format(preflight.offer.download)} за {money.format(preflight.offer.downloadGb)} ГБ</p>
         <p className="mt-1 text-muted-foreground">{tokens.format(preflight.offer.networkMbps)} Мбит/с · проверено в {new Date(preflight.offer.checkedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</p>
       </>}
-      <p className={preflight.offer ? "mt-2" : undefined}>{preflight.problem ?? "На балансе хватает на первый час и загрузку весов."}</p>
+      <p className={preflight.offer ? "mt-2" : undefined}>{preflight.problem ?? (preflight.estimate?.coversSession === false
+        ? "На балансе хватает на запуск. Для полного спринта потребуется пополнение."
+        : "На балансе хватает на спринт и загрузку весов.")}</p>
     </section>}
     {needsToken && <form className="mb-5 space-y-3" onSubmit={event => { event.preventDefault(); void act("configure"); }}>
       <p className="text-sm">Создайте API-ключ в <a className="underline" href={status.tokenSettings} target="_blank" rel="noreferrer">настройках {providerName}</a> и вставьте его сюда один раз.</p>

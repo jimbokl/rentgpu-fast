@@ -97,7 +97,7 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
         params.set("after_token", page.next_token);
       }
     },
-    async compatibleOffers(gpu: GpuModel, disk, minMbps, downloadGb) {
+    async compatibleOffers(gpu: GpuModel, disk, minMbps, downloadGb, billedHours = 4) {
       const profile = gpuProfiles[gpu];
       const data = await request("/bundles/", "POST", {
         type: "on-demand", allocated_storage: disk, limit: 150, order: [["dph_total", "asc"]],
@@ -113,7 +113,7 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
         return [{ id: row.id, reliability: row.reliability2, networkMbps: row.inet_down, hourly: row.search.totalHour,
           diskHourly: row.search.diskHour, trafficRate: row.inet_down_cost, download: row.inet_down_cost * downloadGb }];
       });
-      return offers.sort((a, b) => 4 * (a.hourly - b.hourly) + a.download - b.download || b.networkMbps - a.networkMbps || b.reliability - a.reliability);
+      return offers.sort((a, b) => billedHours * (a.hourly - b.hourly) + a.download - b.download || b.networkMbps - a.networkMbps || b.reliability - a.reliability);
     },
     async start(offerId, disk, restore, label) {
       if (restore) throw new Error("Vast.ai запускается с чистым диском.");

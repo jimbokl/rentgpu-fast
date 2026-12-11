@@ -16,7 +16,6 @@ export const template = "pytorch";
 export const diskGb = 80;
 export const weightsBytes = 30_881_001_760;
 export const draftBytes = 790_328_424;
-const plannedHours = 4;
 const api = "https://teraferma.io/api";
 
 const instanceSchema = z.object({
@@ -88,7 +87,7 @@ export function teraferma(token: string, signal: AbortSignal): RentalProvider {
     async list() {
       return z.object({ instances: z.array(instanceSchema) }).parse(await request("/instances")).instances.map(normalizeInstance);
     },
-    async compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number) {
+    async compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number, billedHours = 4) {
       const catalog = z.object({ offers: z.array(z.unknown()) }).parse(await request(`/offers?gpu=${gpu}&count=1`));
       const profile = gpuProfiles[gpu];
       const extraDisk = Math.max(0, disk - 60);
@@ -104,8 +103,8 @@ export function teraferma(token: string, signal: AbortSignal): RentalProvider {
         if (hourly > profile.hourlyCap) return [];
         return [{ id, reliability, networkMbps: net_down, hourly, diskHourly, trafficRate, download: trafficRate * downloadGb }];
       });
-      const expectedCost = (offer: (typeof offers)[number]) => offer.hourly * plannedHours + offer.download;
-      offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || b.networkMbps - a.networkMbps || a.hourly - b.hourly || b.reliability - a.reliability);
+      const expectedCost = (offer: (typeof offers)[number]) => offer.hourly * billedHours + offer.download;
+      offers.sort((a, b) => expectedCost(a) - expectedCost(b) || b.networkMbps - a.networkMbps || a.hourly - b.hourly || b.reliability - a.reliability);
       return offers;
     },
     async start(offerId: number, disk = diskGb, restore = true) {

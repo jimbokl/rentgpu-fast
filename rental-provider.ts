@@ -15,6 +15,13 @@ export const providerProfiles = {
   },
 } as const;
 
+export const rentalPlanSchema = z.object({
+  workMinutes: z.number().int().positive(),
+  setupMinutes: z.number().int().nonnegative(),
+  sessionsPerWeek: z.number().int().positive(),
+});
+export const defaultRentalPlan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
+
 export type SshEndpoint = { host: string; user: "root"; port: number };
 export type Instance = {
   id: number;
@@ -49,7 +56,7 @@ export type RentalProvider = {
   account(): Promise<{ verified: boolean; sshKeySet?: boolean; balance: number }>;
   verifySshKey?(): Promise<boolean>;
   list(label?: string): Promise<Instance[]>;
-  compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number): Promise<Offer[]>;
+  compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number, billedHours?: number): Promise<Offer[]>;
   start(offerId: number, disk: number, restore: boolean, label: string): Promise<number>;
   get(id: number, label?: string): Promise<Instance>;
   stop(id: number, save: boolean, label?: string): Promise<void>;
