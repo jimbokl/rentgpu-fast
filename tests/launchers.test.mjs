@@ -203,31 +203,65 @@ test("Strata streams KV at 1M, starts without a draft pack and records a crashed
   assert.match(failure, /код 12/);
 });
 
+test("reports unsupported Python before staging files for BB", async t => {
+  const { root, env, script, stub } = await sandbox(t, "install-prerequisites");
+  await stub("bb", "exit 97");
+  await stub("python3", "exit 1");
+  await stub("install", "touch staging-attempted\nexit 97");
+  const installer = await script("install.sh");
+  assert.throws(() => execFileSync("bash", [installer, "--stage-only"], { env, stdio: "pipe" }), error => {
+    assert.equal(error.status, 1);
+    assert.match(error.stderr.toString(), /Python 3\.9/);
+    return true;
+  });
+  await assert.rejects(stat(join(root, "staging-attempted")), { code: "ENOENT" });
+});
+
 test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t => {
   const { root, env } = await sandbox(t, "clients");
   const pi = join(root, "pi");
-  const run = args => execFileSync("python3", [fileURLToPath(shell("install-model.py")), ...args], { env: { ...env, HOME: root, PI_CODING_AGENT_DIR: pi } });
-  run([]);
+  const run = args => execFileSync("python3", [fileURLToPath(shell("install-model.py")), ...args],
+    { env: { ...env, HOME: root, PI_CODING_AGENT_DIR: pi }, stdio: "pipe" });
   const piFile = join(pi, "models.json");
-  const config = JSON.parse(await readFile(piFile, "utf8"));
-  config.providers.other = { baseUrl: "http://localhost:9000/v1" };
+  const model = "qwen4-35b-a3b-abliterated-q3-strata-1m";
+  const existingModel = { id: "custom-local-model", name: "Custom local model" };
+  const config = { providers: { other: { baseUrl: "http://localhost:9000/v1" },
+    "teraferma-qwen4": { baseUrl: "http://localhost:18098/v1/", api: "openai-completions", apiKey: "local", models: [existingModel] } } };
+  const findModel = data => data.providers["teraferma-qwen4"].models.find(entry => entry.id === model);
+  await mkdir(pi);
   await writeFile(piFile, JSON.stringify(config));
+  run([]);
+  const initialText = await readFile(piFile, "utf8");
+  assert.equal(findModel(JSON.parse(initialText)).contextWindow, 204800);
+  run([]);
+  assert.equal(await readFile(piFile, "utf8"), initialText);
   run(["--context", String(options.context), "--max-tokens", String(options.maxTokens)]);
   const synced = JSON.parse(await readFile(piFile, "utf8"));
   const freehand = JSON.parse(await readFile(join(root, ".local", "share", "rentgpu-fast", "freehand", "data", "config.json"), "utf8"));
   assert.deepEqual(synced.providers.other, config.providers.other);
-  assert.equal(synced.providers["teraferma-qwen4"].models[0].contextWindow, options.context);
-  assert.equal(synced.providers["teraferma-qwen4"].models[0].maxTokens, options.maxTokens);
+  assert.deepEqual(synced.providers["teraferma-qwen4"].models[0], existingModel);
+  assert.equal(synced.providers["teraferma-qwen4"].baseUrl, config.providers["teraferma-qwen4"].baseUrl);
+  assert.equal(findModel(synced).contextWindow, options.context);
+  assert.equal(findModel(synced).maxTokens, options.maxTokens);
   assert.equal(freehand.provider, "openai-chat");
   assert.equal(freehand.context_window, options.context);
   assert.equal(freehand.max_output_tokens, options.maxTokens);
   run(["--context", "1048576", "--max-tokens", String(options.maxTokens)]);
-  assert.equal(JSON.parse(await readFile(piFile, "utf8")).providers["teraferma-qwen4"].models[0].contextWindow, 1048576);
+  assert.equal(findModel(JSON.parse(await readFile(piFile, "utf8"))).contextWindow, 1048576);
   assert.equal(JSON.parse(await readFile(join(root, ".local", "share", "rentgpu-fast", "freehand", "data", "config.json"), "utf8")).context_window, 1048576);
   const opencode = JSON.parse(await readFile(join(root, ".local", "share", "rentgpu-fast", "opencode", "config", "opencode.json"), "utf8"));
-  const model = JSON.parse(await readFile(piFile, "utf8")).providers["teraferma-qwen4"].models[0].id;
   assert.deepEqual(opencode.enabled_providers, ["rentgpu"]);
   assert.equal(opencode.model, `rentgpu/${model}`);
   assert.equal(opencode.provider.rentgpu.options.baseURL, "http://127.0.0.1:18098/v1");
   assert.deepEqual(opencode.provider.rentgpu.models[model].limit, { context: 1048576, output: options.maxTokens });
+
+  config.providers["teraferma-qwen4"].baseUrl = "http://localhost:9000/v1";
+  const conflicting = JSON.stringify(config);
+  await writeFile(piFile, conflicting);
+  assert.throws(() => run([]), error => {
+    assert.equal(error.status, 1);
+    assert.match(error.stderr.toString(), /baseUrl/);
+    return true;
+  });
+  assert.equal(await readFile(piFile, "utf8"), conflicting);
 });

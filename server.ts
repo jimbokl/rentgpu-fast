@@ -1,7 +1,9 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -407,7 +409,12 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const canStop = () => Boolean(rental && !rental.cancelPending && !rental.stopping && instance?.status !== "stopped"
     && (rental.id || rental.provider === "vast"));
-  const syncPi = (value: Generation) => run("/usr/bin/python3", [piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput)], { timeout: 5000 });
+  async function syncPi(value: Generation) {
+    const staged = (await readFile(`${assets}/rentgpu-fast/python-path`, "utf8").catch(() => "")).trim();
+    const useStaged = isAbsolute(staged) && !/[\r\n\0]/.test(staged)
+      && await access(staged, constants.X_OK).then(() => true, () => false);
+    return run(useStaged ? staged : "/usr/bin/python3", [piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput)], { timeout: 5000 });
+  }
 
   async function persistMeter(id: number) {
     const inference = proxy.inference();

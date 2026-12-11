@@ -30,34 +30,37 @@ config_path = agent_dir / "models.json"
 config = json.loads(config_path.read_text()) if config_path.exists() else {}
 providers = config.setdefault("providers", {})
 model_id = "qwen4-35b-a3b-abliterated-q3-strata-1m"
+model_url = "http://127.0.0.1:18098/v1"
 changed = False
 if "teraferma-qwen4" not in providers:
     providers["teraferma-qwen4"] = {
-        "baseUrl": "http://127.0.0.1:18098/v1",
+        "baseUrl": model_url,
         "api": "openai-completions",
         "apiKey": "local",
-        "models": [{
-            "id": model_id,
-            "name": "Qwen4 35B · RentGPU Fast",
-            "contextWindow": 204800,
-            "maxTokens": 8192,
-            "reasoning": False,
-            "input": ["text"],
-        }],
+        "models": [],
     }
     changed = True
 
-if args.context is not None:
-    provider = providers["teraferma-qwen4"]
-    model = next((entry for entry in provider.get("models", []) if entry.get("id") == model_id), None)
-    if model is not None:
-        display = model.get("name")
-        if isinstance(display, str) and display.endswith(" · 200K") and args.context != 204800:
-            model["name"] = display.removesuffix(" · 200K")
-            changed = True
-        if model.get("contextWindow") != args.context or model.get("maxTokens") != args.max_tokens:
-            model.update(contextWindow=args.context, maxTokens=args.max_tokens)
-            changed = True
+provider = providers["teraferma-qwen4"]
+models = provider.setdefault("models", [])
+model = next((entry for entry in models if entry.get("id") == model_id), None)
+if model is None:
+    if str(provider.get("baseUrl", model_url)).rstrip("/") not in (model_url, "http://localhost:18098/v1"):
+        parser.exit(1, f"Провайдер teraferma-qwen4 в {config_path} использует другой адрес. Проверьте baseUrl в настройках Pi.\n")
+    provider.setdefault("baseUrl", model_url)
+    provider.setdefault("api", "openai-completions")
+    provider.setdefault("apiKey", "local")
+    models.append({"id": model_id, "name": "Qwen4 35B · RentGPU Fast", "contextWindow": args.context or 204800,
+                   "maxTokens": args.max_tokens or 8192, "reasoning": False, "input": ["text"]})
+    changed = True
+elif args.context is not None:
+    display = model.get("name")
+    if isinstance(display, str) and display.endswith(" · 200K") and args.context != 204800:
+        model["name"] = display.removesuffix(" · 200K")
+        changed = True
+    if model.get("contextWindow") != args.context or model.get("maxTokens") != args.max_tokens:
+        model.update(contextWindow=args.context, maxTokens=args.max_tokens)
+        changed = True
 
 if changed:
     write_config(config_path, config)
@@ -83,7 +86,7 @@ if args.context is not None or not opencode_path.exists():
             "rentgpu": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "RentGPU Fast",
-                "options": {"baseURL": "http://127.0.0.1:18098/v1", "apiKey": "local"},
+                "options": {"baseURL": model_url, "apiKey": "local"},
                 "models": {
                     model_id: {
                         "name": "Qwen4 35B · RentGPU Fast",

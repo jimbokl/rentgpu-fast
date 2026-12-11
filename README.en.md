@@ -4,7 +4,7 @@ Run Qwen4 35B with a 204,800-token context on a rented RTX 4090, from BB on a Ma
 
 ## First run
 
-Install BB with your chosen harness and Node.js with npm. Verify your rental account and add funds.
+On macOS, install BB with your chosen harness, Node.js with npm, and Python 3.9 or later. Make sure `bb`, `npm`, and `python3` are available in your terminal. A funded rental account is needed when you start a GPU.
 
 ```bash
 git clone https://github.com/jimbokl/rentgpu-fast.git
@@ -34,4 +34,4 @@ The rental balance appears at the top of the panel and in its chat tab. It refre
 
 After a confirmed stop, **Последняя аренда** shows setup time, time to the first completed response, and reported tokens. For Vast.ai, click **Обновить списания** to retrieve itemized charges for the instance. The record includes the latest successful check time. Run `bb tera-qwen-slot history` to export the last 50 rental records on the Mac. [Vast.ai billing API](https://docs.vast.ai/api-reference/billing/show-charges)
 
-Strata Wide‑64 is the default. Seppia is an experimental choice with a prebuilt CUDA 12.8 runtime, an API readiness check and protection against repeated tool calls. The benchmark measured 342.2 tokens/s across nine short requests and about 592 tokens/s on new code. Quality regressions in working prompts still need investigation before switching the default. [Benchmarks](benchmarks/README.md) · [Release](https://github.com/jimbokl/rentgpu-fast/releases/tag/v0.1.0)
+On the same RTX 4090 at 200K with DFlash2, end-to-end throughput across nine short prompts rose from **305.75 tokens/s with Strata** to **338.95 tokens/s with Seppia**. An exact recall with 195,305 input tokens took 24.02 s on Strata and 14.25 s on Seppia. Both engines passed one of three coding replays. Strata Wide‑64 remains the default while the 2× target on coding replays is investigated. [Benchmark method and results](benchmarks/README.md#парный-замер-на-vastai)

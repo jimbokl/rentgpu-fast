@@ -10,7 +10,7 @@ execFile[Symbol.for("nodejs.util.promisify.custom")] = async (command, args) => 
 };
 mock.module("node:child_process", { namedExports: { execFile, spawn: () => ({ on() {}, unref() {}, kill() {} }) } });
 const sshKey = "ssh-ed25519 AAAARentgpuFastFixture key";
-mock.module("node:fs/promises", { namedExports: { access: async () => {}, readFile: async () => sshKey } });
+mock.module("node:fs/promises", { namedExports: { access: async () => {}, readFile: async path => path.endsWith("/python-path") ? state.stagedPython : sshKey } });
 mock.module("node:timers/promises", { namedExports: { setTimeout: (_ms, _value, { signal }) => new Promise(resolve => {
   state.wake = resolve;
   signal.addEventListener("abort", resolve, { once: true });
@@ -31,13 +31,13 @@ const empty = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputToken
 const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, reliability: 0.99,
   disk: 90, cuda: "12.8", price: 37, disk_rub: 0.5, net_down: 1500, traffic_rub: 0.5 };
 
-async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
+async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl", stagedPython = "") {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [], vastCatalogError: false,
     gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
     vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending",
-    vastOffers: [96], vastOfferErrors: new Map(), vastMinMbps: 1000 };
+    vastOffers: [96], vastOfferErrors: new Map(), vastMinMbps: 1000, stagedPython };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -549,6 +549,15 @@ test("saves the next context independently and adjusts an output limit that no l
   assert.deepEqual((await actions.set_context(32768)).generation, smaller);
   assert.deepEqual(memory.get("generation-options"), smaller);
   assert.ok(state.commands.some(call => call[0] === "/usr/bin/python3" && call.includes("32768") && call.includes("16384")));
+  assert.equal(state.startCount, 0);
+});
+
+test("uses the installer-selected Python when synchronizing the BB harnesses", async t => {
+  const python = "/opt/tools/Python 3.13/bin/python3";
+  const { actions } = await fixture(t, undefined, `${python}\n`);
+  const status = await actions.generation(options);
+  assert.deepEqual(status.generation, options);
+  assert.ok(state.commands.some(call => call[0] === python && call.includes(String(options.context))));
   assert.equal(state.startCount, 0);
 });
 
