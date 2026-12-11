@@ -105,6 +105,7 @@ const receiptSchema = z.object({
   requestedAt: z.number(), billingAt: z.number().nullable(), readyAt: z.number().nullable(), stoppedAt: z.number(),
   reason: z.enum(["manual", "idle", "setup", "network", "external"]),
   rentalAmount: z.number().nullable(), trafficAmount: z.number().nullable(), inference: inferenceSchema,
+  totalAmount: z.number().optional(), chargesCheckedAt: z.number().nonnegative().optional(),
 });
 type Receipt = z.infer<typeof receiptSchema>;
 const statusSchema = z.object({
@@ -125,6 +126,7 @@ const statusSchema = z.object({
 export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   refresh_balance: { input: z.null(), output: statusSchema },
+  refresh_receipt: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
   configure_vast: { input: vastKeySchema, output: statusSchema },
   set_provider: { input: providerSchema, output: statusSchema },
@@ -385,6 +387,26 @@ export default async function plugin(bb: BbPluginApi) {
     const next = [row, ...receipts].slice(0, maxReceipts);
     await bb.storage.kv.set(receiptsKey, next);
     receipts = next;
+  }
+
+  async function refreshReceiptCharges() {
+    if (rental || legacyId || providerId() !== "vast") return readStatus();
+    const receipt = receipts.find(row => row.provider === "vast");
+    if (!receipt) return readStatus();
+    try {
+      const charges = await api().charges?.(receipt.id, receipt.billingAt ?? receipt.requestedAt, receipt.stoppedAt);
+      if (charges) {
+        const updated = { ...receipt, ...charges, chargesCheckedAt: Date.now() };
+        const next = receipts.map(row => row === receipt ? updated : row);
+        await bb.storage.kv.set(receiptsKey, next);
+        receipts = next;
+      }
+      message = null;
+    } catch (error) {
+      message = authError(error) ? "Для чтения списаний Vast.ai нужны права billing_read."
+        : "Не удалось обновить списания Vast.ai. Последние данные сохранены.";
+    }
+    return readStatus();
   }
 
   function sampleGpu(id: number, endpoint: SshEndpoint) {
@@ -840,6 +862,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     status: readStatus,
     refresh_balance: async () => { await refreshBalance(true); return readStatus(); },
+    refresh_receipt: () => exclusive(refreshReceiptCharges),
     configure: value => safely(() => configure(defaultProvider, value)),
     configure_vast: value => safely(() => configure("vast", value)),
     set_provider: provider => safely(async () => {

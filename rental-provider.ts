@@ -52,8 +52,10 @@ export type Offer = {
   trafficRate: number;
   download: number;
 };
+export type RentalCharges = { totalAmount: number; rentalAmount: number | null; trafficAmount: number | null };
 export type RentalProvider = {
   account(): Promise<{ verified: boolean; sshKeySet?: boolean; balance: number }>;
+  charges?(id: number, from: number, to: number): Promise<RentalCharges | null>;
   verifySshKey?(): Promise<boolean>;
   list(label?: string): Promise<Instance[]>;
   compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number, billedHours?: number): Promise<Offer[]>;

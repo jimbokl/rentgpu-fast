@@ -22,6 +22,12 @@ const rowSchema = z.object({
 });
 const publicKeySchema = z.object({ public_key: z.string(), deleted_at: z.string().nullish() });
 const keyListSchema = z.array(publicKeySchema).or(z.object({ ssh_keys: z.array(publicKeySchema) }).transform(value => value.ssh_keys));
+const chargesPageSchema = z.object({ success: z.literal(true), next_token: z.string().nullish(),
+  results: z.array(z.object({ source: z.string().nullish(), type: z.string(), amount: z.number(),
+    items: z.array(z.object({ type: z.string(), amount: z.number() })).nullish() })) });
+const rentalChargeTypes = ["gpu", "disk"];
+const trafficChargeTypes = ["bwd", "bwu"];
+const supportedChargeTypes = new Set([...rentalChargeTypes, ...trafficChargeTypes]);
 const gpuName = (name: string) => gpuModelSchema.safeParse(name.trim().toLowerCase().replace(/ +|_/g, "-")).data;
 const hostPattern = /^ssh\d*\.vast\.ai$/i;
 
@@ -74,6 +80,31 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
       const { balance, credit } = z.object({ balance: z.number(), credit: z.number().nullish() })
         .parse(await request("/users/current/"));
       return { verified: true, balance: credit ?? balance };
+    },
+    async charges(id, from, to) {
+      const daySeconds = 86400;
+      const startOfDay = (milliseconds: number) => Math.floor(milliseconds / (daySeconds * 1000)) * daySeconds;
+      const params = new URLSearchParams({ limit: "100", format: "table", select_filters: JSON.stringify({
+        day: { gte: startOfDay(from), lte: startOfDay(to) + daySeconds - 1 }, type: { in: ["instance"] },
+      }) });
+      const source = `instance-${id}`;
+      const cursors = new Set<string>();
+      while (true) {
+        const page = chargesPageSchema.parse(await request(`/charges/?${params}`));
+        const row = page.results.find(record => record.type === "instance" && record.source === source);
+        if (row) {
+          const items = row.items;
+          if (!items?.length || items.some(item => !supportedChargeTypes.has(item.type))) {
+            return { totalAmount: row.amount, rentalAmount: null, trafficAmount: null };
+          }
+          const sum = (types: string[]) => items.reduce((total, item) => total + (types.includes(item.type) ? item.amount : 0), 0);
+          return { totalAmount: row.amount, rentalAmount: sum(rentalChargeTypes), trafficAmount: sum(trafficChargeTypes) };
+        }
+        if (!page.next_token) return null;
+        if (cursors.has(page.next_token)) throw new Error("Vast.ai вернул повторяющуюся страницу списаний.");
+        cursors.add(page.next_token);
+        params.set("after_token", page.next_token);
+      }
     },
     async verifySshKey() {
       const key = await readFile(publicKeyPath, "utf8");

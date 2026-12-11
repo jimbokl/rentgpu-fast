@@ -23,6 +23,7 @@ const currencyFormats = {
   RUB: new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" }),
   USD: new Intl.NumberFormat("ru-RU", { style: "currency", currency: "USD" }),
 };
+const vastChargeFormat = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "USD", maximumFractionDigits: 3 });
 const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
 const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K", [longStrataContext]: "1M" };
@@ -36,13 +37,20 @@ function durationLabel(minutes: number) {
   return hours && remainder ? `${hours} ч ${remainder} мин` : hours ? `${hours} ч` : `${remainder} мин`;
 }
 
-function RentalReceipt({ receipt }: { receipt: NonNullable<Status["lastReceipt"]> }) {
-  const formatMoney = currencyFormats[providerProfiles[receipt.provider].currency];
+function RentalReceipt({ receipt, refresh, refreshing }: {
+  receipt: NonNullable<Status["lastReceipt"]>;
+  refresh: (() => void) | null;
+  refreshing: boolean;
+}) {
+  const formatMoney = receipt.provider === "vast" ? vastChargeFormat : currencyFormats.RUB;
   const { rentalAmount, trafficAmount, inference } = receipt;
-  const total = rentalAmount != null && trafficAmount != null ? rentalAmount + trafficAmount : null;
+  const total = receipt.totalAmount ?? (rentalAmount != null && trafficAmount != null ? rentalAmount + trafficAmount : null);
   const costPerMillion = total != null && inference.outputTokens > 0 && inference.requests === inference.reported
     ? total * 1_000_000 / inference.outputTokens : null;
   const gpu = gpuModelSchema.safeParse(receipt.reportedGpu);
+  const chargeStatus = receipt.provider === "vast"
+    ? total == null ? "Детализация Vast.ai появится после обработки списаний." : `Списания Vast.ai на ${balanceDate.format(receipt.chargesCheckedAt ?? receipt.stoppedAt)}.`
+    : total == null ? "Итоговые списания доступны в кабинете провайдера." : "Суммы получены при остановке. Поздние начисления видны в кабинете провайдера.";
   return <details className="mb-4 rounded-md border border-border p-3 text-sm">
     <summary className="cursor-pointer font-medium">Последняя аренда · {balanceDate.format(receipt.stoppedAt)}{total != null && ` · ${formatMoney.format(total)}`}</summary>
     <p className="mt-2 text-muted-foreground">{gpu.success ? gpuProfiles[gpu.data].label : `Запрос на ${gpuProfiles[receipt.requestedGpu].label}`}{receipt.context != null && ` · ${contextLabels[receipt.context]}`}</p>
@@ -50,11 +58,14 @@ function RentalReceipt({ receipt }: { receipt: NonNullable<Status["lastReceipt"]
       {receipt.readyAt != null && <div><dt className="text-muted-foreground">До готовности</dt><dd className="font-mono">{countdown(receipt.readyAt, receipt.requestedAt)}</dd></div>}
       {inference.firstSuccessAt != null && <div><dt className="text-muted-foreground">До завершения первого ответа</dt><dd className="font-mono">{countdown(inference.firstSuccessAt, receipt.requestedAt)}</dd></div>}
       <div><dt className="text-muted-foreground">Выходные токены</dt><dd className="font-mono">{inference.reported ? tokens.format(inference.outputTokens) : "—"}</dd></div>
-      {rentalAmount != null && <div><dt className="text-muted-foreground">Аренда</dt><dd className="font-mono">{formatMoney.format(rentalAmount)}</dd></div>}
+      {rentalAmount != null && <div><dt className="text-muted-foreground">GPU и диск</dt><dd className="font-mono">{formatMoney.format(rentalAmount)}</dd></div>}
       {trafficAmount != null && <div><dt className="text-muted-foreground">Трафик</dt><dd className="font-mono">{formatMoney.format(trafficAmount)}</dd></div>}
       {costPerMillion != null && <div><dt className="text-muted-foreground">За 1 млн выходных токенов</dt><dd className="font-mono">{formatMoney.format(costPerMillion)}</dd></div>}
     </dl>
-    <p className="mt-2 text-muted-foreground">{total == null ? "Итоговые списания доступны в кабинете провайдера." : "Суммы получены при остановке. Поздние начисления видны в кабинете провайдера."}</p>
+    <p className="mt-2 text-muted-foreground" aria-live="polite">{chargeStatus}</p>
+    {receipt.provider === "vast" && <button type="button" className="mt-2 rounded-md border border-border px-3 py-1.5 disabled:opacity-50" disabled={!refresh} onClick={() => refresh?.()}>
+      {refreshing ? "Проверяем…" : "Обновить списания"}
+    </button>}
   </details>;
 }
 
@@ -80,7 +91,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [draft, setDraft] = useState<Generation | null>(null);
   const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "refresh_balance" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "refresh_balance" | "refresh_receipt" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
@@ -137,6 +148,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       if (action === "generation") return;
       const next = action === "configure" ? status?.provider === "vast" ? await rpc.call("configure_vast", secret.trim()) : await rpc.call("configure", secret.trim())
         : action === "refresh_balance" ? await rpc.call("refresh_balance")
+        : action === "refresh_receipt" ? await rpc.call("refresh_receipt")
         : action === "auto_stop" ? await rpc.call("auto_stop", status?.idleDisabled === true)
         : action === "start" ? await rpc.call("start", { rebuild: true, engine })
         : await rpc.call("stop");
@@ -327,7 +339,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       {gpu && now - gpu.sampledAt > 25000 && <p className="mt-2 text-xs text-muted-foreground">Последние показания GPU в {new Date(gpu.sampledAt).toLocaleTimeString("ru-RU")}.</p>}
       {inference && inference.reported < inference.requests && <p className="mt-2 text-xs text-muted-foreground">Число токенов получено для {inference.reported} из {inference.requests} запросов.</p>}
     </section>}
-    {status?.phase === "off" && status.lastReceipt && <RentalReceipt receipt={status.lastReceipt} />}
+    {status?.phase === "off" && status.lastReceipt && <RentalReceipt receipt={status.lastReceipt}
+      refresh={busy || needsToken ? null : () => void act("refresh_receipt")} refreshing={busy === "refresh_receipt"} />}
     {status?.deadline != null && <div className="mb-4">
       <div role="timer" aria-label="Время аренды" className="font-mono text-3xl tabular-nums">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</div>
       <p className="mt-1 text-sm text-muted-foreground">Время платной аренды</p>

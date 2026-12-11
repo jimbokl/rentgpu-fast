@@ -36,7 +36,7 @@ async function fixture(t) {
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [],
     gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
-    vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0 };
+    vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending" };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -66,6 +66,22 @@ async function fixture(t) {
       switch (url.pathname) {
         case "/api/v0/users/current/": return Response.json({ balance: 0, credit: 8.25 });
         case "/api/v0/ssh/": return Response.json([{ public_key: sshKey }]);
+        case "/api/v0/charges/": {
+          assert.equal(init.method, "GET");
+          assert.equal(url.searchParams.get("format"), "table");
+          const filters = JSON.parse(url.searchParams.get("select_filters"));
+          assert.deepEqual(filters.type, { in: ["instance"] });
+          assert.equal(filters.day.gte % 86400, 0);
+          assert.equal(filters.day.lte % 86400, 86399);
+          if (state.vastCharges === "denied") return Response.json({}, { status: 403 });
+          if (state.vastCharges === "pending") return Response.json({ success: true, results: [], next_token: null });
+          if (!url.searchParams.has("after_token")) return Response.json({ success: true, next_token: "second-page",
+            results: [{ type: "instance", source: "instance-123", amount: 9.99 }] });
+          assert.equal(url.searchParams.get("after_token"), "second-page");
+          return Response.json({ success: true, next_token: null, results: [{ type: "instance", source: "instance-33",
+            amount: 0.122, items: [{ type: "gpu", amount: 0.05 }, { type: "disk", amount: 0.02 },
+              { type: "bwd", amount: 0.05 }, { type: "bwu", amount: 0.002 }] }] });
+        }
         case "/api/v0/bundles/": {
           const query = JSON.parse(init.body);
           assert.equal(query.allocated_storage, 80);
@@ -171,6 +187,8 @@ test("quotes Vast in USD without a key, then runs the managed SSH and confirmed 
   assert.ok(state.commands.some(command => command.includes("root@ssh5.vast.ai") && command.includes("HostKeyAlias=vast-qwen-33")));
   await tick();
   assert.equal(actions.status().phase, "ready");
+  await actions.refresh_receipt(null);
+  assert.ok(state.requests.every(([, path]) => path !== "/api/v0/charges/"));
   assert.equal(actions.status().hourlyAmount, 0.45);
   assert.equal(actions.status().metrics.prefill_s, 0.12);
   assert.equal(actions.status().metrics.prompt_tokens, 196000);
@@ -191,6 +209,20 @@ test("quotes Vast in USD without a key, then runs the managed SSH and confirmed 
   assert.equal(receipt.rentalAmount, null);
   assert.equal(receipt.trafficAmount, null);
   assert.deepEqual(memory.get("rental-receipts"), [receipt]);
+  const pending = await actions.refresh_receipt(null);
+  assert.deepEqual(pending.lastReceipt, receipt);
+  state.vastCharges = "paid";
+  const paid = await actions.refresh_receipt(null);
+  assert.equal(paid.lastReceipt.totalAmount, 0.122);
+  assert.equal(paid.lastReceipt.rentalAmount, 0.07);
+  assert.ok(Math.abs(paid.lastReceipt.trafficAmount - 0.052) < 1e-10);
+  assert.equal(paid.lastReceipt.chargesCheckedAt, state.now);
+  assert.deepEqual(memory.get("rental-receipts"), [paid.lastReceipt]);
+  state.vastCharges = "denied";
+  const denied = await actions.refresh_receipt(null);
+  assert.equal(denied.invalidToken, false);
+  assert.match(denied.message, /billing_read/);
+  assert.deepEqual(denied.lastReceipt, paid.lastReceipt);
   const original = await actions.set_provider("teraferma");
   assert.equal(original.currency, "RUB");
   assert.equal(original.configured, true);
