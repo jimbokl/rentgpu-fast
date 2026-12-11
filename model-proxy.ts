@@ -35,9 +35,11 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       if (!active.delete(incoming) || currentEpoch !== epoch) return;
       lastActivity = Date.now();
       totals = {
+        ...totals,
         requests: totals.requests + 1, failed: totals.failed + Number(failed), reported: totals.reported + Number(usage !== null),
         inputTokens: totals.inputTokens + (usage?.inputTokens ?? 0), outputTokens: totals.outputTokens + (usage?.outputTokens ?? 0),
         lastUsage: usage ?? totals.lastUsage,
+        ...(!failed && totals.firstSuccessAt === undefined && { firstSuccessAt: lastActivity }),
       };
     }
 
@@ -84,12 +86,13 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
     });
     upstream.on("response", response => {
       const status = response.statusCode ?? 502;
-      const reader = inference && status < 400 ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
+      const success = status >= 200 && status < 300;
+      const reader = inference && success ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
       if (reader) response.on("data", chunk => reader.write(chunk));
       outgoing.writeHead(status, response.headers);
       pipeline(response, outgoing, error => {
         const result = reader?.finish();
-        finish(Boolean(error) || status >= 400 || result?.failed === true, result?.usage);
+        finish(Boolean(error) || !success || result?.failed === true, result?.usage);
       });
     });
     outgoing.on("close", () => {

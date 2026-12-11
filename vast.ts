@@ -45,9 +45,10 @@ function rowToInstance(row: z.infer<typeof rowSchema>): Instance {
 
 export function vast(token: string | undefined, signal: AbortSignal, publicKeyPath: string): RentalProvider {
   async function request(path: string, method = "GET", body?: object, version = "v0"): Promise<unknown> {
+    const key = path === "/bundles/" ? undefined : token;
     const response = await fetch(`${api}/${version}${path}`, {
       method, ...(body && { body: JSON.stringify(body) }),
-      headers: { ...(token && { Authorization: `Bearer ${token}` }), ...(body && { "Content-Type": "application/json" }) },
+      headers: { ...(key && { Authorization: `Bearer ${key}` }), ...(body && { "Content-Type": "application/json" }) },
       signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]), redirect: "error",
     }).catch(() => { throw new Error("Vast.ai не ответил. Состояние аренды пока неизвестно."); });
     if (!response.ok) {
@@ -70,8 +71,9 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
   }
   return {
     async account() {
-      const { balance } = z.object({ balance: z.number() }).parse(await request("/users/current"));
-      return { verified: true, balance };
+      const { balance, credit } = z.object({ balance: z.number(), credit: z.number().nullish() })
+        .parse(await request("/users/current/"));
+      return { verified: true, balance: credit ?? balance };
     },
     async verifySshKey() {
       const key = await readFile(publicKeyPath, "utf8");
@@ -87,7 +89,7 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
       const cursors = new Set<string>();
       while (true) {
         const page = z.object({ instances: z.array(rowSchema), next_token: z.string().nullish() })
-          .parse(await request(`/instances?${params}`, "GET", undefined, "v1"));
+          .parse(await request(`/instances/?${params}`, "GET", undefined, "v1"));
         instances.push(...page.instances
           .filter(row => label ? row.label === label : labelSchema.safeParse(row.label).success)
           .map(rowToInstance));

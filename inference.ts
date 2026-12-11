@@ -7,7 +7,7 @@ const responseUsage = z.object({ usage: tokenUsage.optional(), error: z.unknown(
 const maxTelemetryBytes = 2 * 1024 * 1024;
 
 export const inferenceSchema = z.object({ requests: count, failed: count, reported: count, inputTokens: count, outputTokens: count,
-  lastUsage: z.object({ inputTokens: count, outputTokens: count }).nullable() });
+  lastUsage: z.object({ inputTokens: count, outputTokens: count }).nullable(), firstSuccessAt: z.number().nonnegative().optional() });
 export type Inference = z.infer<typeof inferenceSchema>;
 export const emptyInference: Inference = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputTokens: 0, lastUsage: null };
 

@@ -39,27 +39,33 @@ const pendingWait = 90_000;
 const stopRetryDelay = 30_000;
 const balanceInterval = 30_000;
 const meterKey = "rental-meter";
+const receiptsKey = "rental-receipts";
+const maxReceipts = 50;
 const optionsKey = "generation-options";
 const gpuModelKey = "gpu-model";
 const providerKey = "rental-provider";
 const planKey = "rental-plan";
 type Drafting = "dflash2" | "off";
-const inspectSetup = (remoteDir: string, drafting: Drafting) => `mkdir -p ${remoteDir}/logs
+function inspectSetup(remoteDir: string, drafting: Drafting, engine: z.infer<typeof engineSchema>) {
+  // Seppia writes ranges into a sparse file. Strata appends to a sequential file.
+  const sparse = engine === "seppia";
+  return `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
 if test -f serve.failed; then printf serve-failed
 elif test -f setup.failed; then printf failed
 elif test -f .ready${drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
 elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     printf 'preparing '
-    find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '%b\\n' 2>/dev/null | awk '{sum += $1 * 512} END {printf "%.0f", sum}'
+    find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '${sparse ? "%b" : "%s"}\\n' 2>/dev/null | awk '{sum += $1 * ${sparse ? 512 : 1}} END {printf "%.0f", sum}'
 else printf missing; fi`;
+}
 const beginSetup = (remoteDir: string, drafting: Drafting) => `cd ${remoteDir}
 nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
 const rentalSchema = z.object({
-  id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(),
+  id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(), readyAt: z.number().optional(),
   rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
   idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
@@ -93,6 +99,14 @@ const strataRequestSchema = z.object({
 });
 const strataMetricsSchema = z.object({ requests: z.array(z.unknown()) });
 const meterSchema = z.object({ id: z.number().int().positive(), provider: providerSchema.optional(), inference: inferenceSchema, gpu: gpuSchema.nullable() });
+const receiptSchema = z.object({
+  id: z.number().int().positive(), provider: providerSchema, requestedGpu: gpuModelSchema, reportedGpu: z.string().nullable(),
+  engine: engineSchema.nullable(), context: z.literal(contextWindows).nullable(),
+  requestedAt: z.number(), billingAt: z.number().nullable(), readyAt: z.number().nullable(), stoppedAt: z.number(),
+  reason: z.enum(["manual", "idle", "setup", "network", "external"]),
+  rentalAmount: z.number().nullable(), trafficAmount: z.number().nullable(), inference: inferenceSchema,
+});
+type Receipt = z.infer<typeof receiptSchema>;
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
@@ -105,6 +119,7 @@ const statusSchema = z.object({
   hourlyAmount: z.number().nullable(), costAmount: z.number().nullable(), trafficAmount: z.number().nullable(), balanceAmount: z.number().nullable(),
   billingAt: z.number().nullable(), billing: z.boolean().nullable(), deadline: z.number().nullable(), idleAt: z.number().nullable(), idleDisabled: z.boolean(),
   message: z.string().nullable(), lastStop: z.enum(["manual", "idle"]).nullable(),
+  lastReceipt: receiptSchema.nullable(),
   dashboard: z.string(), tokenSettings: z.string(),
 });
 export const rpcContract = defineRpcContract({
@@ -231,6 +246,7 @@ export default async function plugin(bb: BbPluginApi) {
   const proxy = modelProxy();
   proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : generation));
   const savedMeter = meterSchema.safeParse(await bb.storage.kv.get(meterKey)).data;
+  let receipts = z.array(receiptSchema).safeParse(await bb.storage.kv.get(receiptsKey)).data ?? [];
   let meter = (savedMeter?.provider ?? defaultProvider) === providerId() && (!rental || savedMeter?.id === rental.id) ? savedMeter : undefined;
   let meterId = meter?.id;
   if (meter) proxy.setInference(meter.inference);
@@ -356,6 +372,21 @@ export default async function plugin(bb: BbPluginApi) {
     meter = snapshot;
   }
 
+  async function recordReceipt(current: Rental, stopped: Instance, reportedGpu: string | null, stoppedAt: number) {
+    const provider = current.provider ?? defaultProvider;
+    if (receipts.some(row => row.provider === provider && row.id === stopped.id && row.requestedAt === current.requestedAt)) return;
+    const row: Receipt = {
+      id: stopped.id, provider, requestedGpu: current.gpuModel ?? defaultGpu, reportedGpu,
+      engine: current.engine ?? null, context: current.generation?.context ?? null,
+      requestedAt: current.requestedAt, billingAt: current.billingAt ?? null, readyAt: current.readyAt ?? null, stoppedAt,
+      reason: current.stopping === "manual" && current.failure ? "setup" : current.stopping ?? "external",
+      rentalAmount: stopped.cost ?? null, trafficAmount: stopped.traffic ?? null, inference: proxy.inference(),
+    };
+    const next = [row, ...receipts].slice(0, maxReceipts);
+    await bb.storage.kv.set(receiptsKey, next);
+    receipts = next;
+  }
+
   function sampleGpu(id: number, endpoint: SshEndpoint) {
     if (Date.now() - lastGpuAt < 8000) return;
     lastGpuAt = Date.now();
@@ -388,18 +419,19 @@ export default async function plugin(bb: BbPluginApi) {
       idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
       idleDisabled: rental?.idleDisabled === true,
       message: rental?.failure ?? message ?? setupMessage ?? (instance?.note === "Сервер готов" && !isReady ? null : instance?.note) ?? instance?.stage_note ?? null, lastStop,
+      lastReceipt: receipts.find(row => row.provider === providerId()) ?? null,
       dashboard: rubles && rental?.id ? `https://teraferma.io/kabinet/#server/${rental.id}` : dashboard,
       tokenSettings,
     };
   }
   async function stopLocal() {
+    proxy.allow(false);
+    isReady = false;
     connection?.abort();
     await connecting;
     if (tunnelEndpoint) await closeTunnel(tunnelEndpoint);
     tunnelEndpoint = null;
     healthFailures = 0;
-    isReady = false;
-    proxy.allow(false);
   }
   function connect(endpoint: SshEndpoint, serverId: number, rebuild: boolean, openTunnel: boolean) {
     if (connecting || Date.now() - lastConnect < 20_000) return;
@@ -426,7 +458,7 @@ export default async function plugin(bb: BbPluginApi) {
         let retryStrata = false;
         if (rebuild) {
           const remote = (command: string) => run("/usr/bin/ssh", [...args, host, command], { timeout: 12000, signal });
-          const { stdout } = await remote(inspectSetup(config.remote, drafting));
+          const { stdout } = await remote(inspectSetup(config.remote, drafting, engine));
           const [stage, received] = (stdout.trim().split("\n").at(-1) ?? "").split(" ");
           retryStrata = stage === "serve-failed" && engine === "strata" && rental?.verified === true;
           if (stage === "missing") {
@@ -470,14 +502,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (await ready((current.generation ?? defaultGeneration).context, abort.signal)) {
       healthFailures = 0;
-      isReady = true;
       if (!hasBeenReady) {
-        if (!current.verified) await store({ ...current, verified: true });
+        if (!current.verified) await store({ ...current, verified: true, readyAt: Date.now() });
         hasBeenReady = true;
         proxy.reset();
         proxy.arm();
       }
       proxy.allow(true);
+      isReady = true;
       sampleGpu(hostId, endpoint);
       if (Date.now() - lastMetricsAt >= 8000) {
         lastMetricsAt = Date.now();
@@ -576,6 +608,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
+    const previousGpu = instance?.id === rental.id ? instance.gpu ?? null : null;
     instance = await client.get(rental.id, rental.label);
     if (meterId !== rental.id) {
       meterId = rental.id;
@@ -586,20 +619,22 @@ export default async function plugin(bb: BbPluginApi) {
     message = null;
     if (instance.status === "stopped" && instance.billing !== true) {
       const stopped = instance;
+      const stoppedAt = Date.now();
       const retryOffer = rental.stopping === "network" && !rental.retriedNetwork && rental.billingAt === undefined
         && stopped.cost === 0 && stopped.traffic === 0 ? rental.offerId : undefined;
       const minMbps = rental.minMbps;
       const engine = rental.engine;
       const retryGpu = rental.gpuModel ?? defaultGpu;
       const previousGeneration = rental.generation ?? defaultGeneration;
+      updatePower(false);
+      await stopLocal();
+      await persistMeter(stopped.id).catch(() => undefined);
+      await recordReceipt(rental, stopped, stopped.gpu ?? previousGpu, stoppedAt);
       previousInstance = stopped;
       lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
       const networkFailure = `Скорость сети оказалась ниже ${minMbps} Мбит/с. Сервер остановлен.`;
       message = rental.stopping === "network" ? networkFailure : rental.failure ?? stopped.error ?? null;
       await store(null);
-      updatePower(false);
-      await stopLocal();
-      await persistMeter(stopped.id).catch(() => undefined);
       setupMessage = null;
       download = null;
       setupFailure = null;
@@ -875,9 +910,13 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.cli.register({
     name: "tera-qwen-slot", summary: "Управление арендой GPU для Qwen",
-    commands: [{ name: "status", summary: "Статус аренды", usage: "bb tera-qwen-slot status" }],
+    commands: [
+      { name: "status", summary: "Статус аренды", usage: "bb tera-qwen-slot status" },
+      { name: "history", summary: "Последние завершённые аренды", usage: "bb tera-qwen-slot history" },
+    ],
     async run([action]) {
-      return { exitCode: 0, stdout: action === "status" ? JSON.stringify(readStatus()) : "bb tera-qwen-slot status" };
+      return { exitCode: 0, stdout: action === "status" ? JSON.stringify(readStatus())
+        : action === "history" ? JSON.stringify(receipts) : "bb tera-qwen-slot status|history" };
     },
   });
   bb.background.service("qwen-session", {

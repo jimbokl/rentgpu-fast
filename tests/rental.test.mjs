@@ -59,12 +59,12 @@ async function fixture(t) {
     }
     if (url.host === "console.vast.ai") {
       state.requests.push([init?.method ?? "GET", url.pathname]);
-      if (url.pathname !== "/api/v0/bundles/") assert.equal(init?.headers.Authorization, "Bearer vast-mock-key-1234567");
+      assert.equal(init?.headers.Authorization, url.pathname === "/api/v0/bundles/" ? undefined : "Bearer vast-mock-key-1234567");
       const current = { id: 33, label: state.vastForeignLabel ? "different-label" : state.vastLabel,
         actual_status: "running", gpu_name: "RTX 4090", num_gpus: 1, start_date: state.now / 1000,
         ssh_host: "ssh5.vast.ai", ssh_port: 33001, inet_down: 1500, dph_total: 0.45 };
       switch (url.pathname) {
-        case "/api/v0/users/current": return Response.json({ balance: 8.25 });
+        case "/api/v0/users/current/": return Response.json({ balance: 0, credit: 8.25 });
         case "/api/v0/ssh/": return Response.json([{ public_key: sshKey }]);
         case "/api/v0/bundles/": {
           const query = JSON.parse(init.body);
@@ -76,7 +76,7 @@ async function fixture(t) {
             disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
             search: { totalHour: 0.45, diskHour: 0.03 } }] });
         }
-        case "/api/v1/instances": {
+        case "/api/v1/instances/": {
           const filter = JSON.parse(url.searchParams.get("select_filters") ?? "{}");
           if (filter.label) assert.equal(filter.label.eq, state.vastLabel);
           const foreign = { ...current, id: 123, label: "customer-instance" };
@@ -184,6 +184,13 @@ test("quotes Vast in USD without a key, then runs the managed SSH and confirmed 
   await tick();
   assert.equal(actions.status().phase, "off");
   assert.equal(actions.status().lastStop, "manual");
+  const receipt = actions.status().lastReceipt;
+  assert.equal(receipt.provider, "vast");
+  assert.equal(receipt.reportedGpu, "rtx-4090");
+  assert.ok(receipt.requestedAt <= receipt.readyAt && receipt.readyAt <= receipt.stoppedAt);
+  assert.equal(receipt.rentalAmount, null);
+  assert.equal(receipt.trafficAmount, null);
+  assert.deepEqual(memory.get("rental-receipts"), [receipt]);
   const original = await actions.set_provider("teraferma");
   assert.equal(original.currency, "RUB");
   assert.equal(original.configured, true);
@@ -445,6 +452,8 @@ test("uses the selected window to launch and verify the engine, retries an uncon
   await tick();
   assert.equal(actions.status().phase, "off");
   assert.equal(actions.status().costRub, 5);
+  assert.equal(actions.status().lastReceipt.rentalAmount, 5);
+  assert.equal(actions.status().lastReceipt.trafficAmount, 2);
   assert.equal(actions.status().balanceRub, 96);
   state.balanceGate = null;
   releaseBalance();

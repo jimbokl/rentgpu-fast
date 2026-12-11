@@ -33,6 +33,8 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   const chat = body => fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { Authorization: "local-test" }, body: JSON.stringify(body) });
   const response = await chat({ stream: true, max_tokens: 10000 });
   assert.match(await response.text(), /ответ.*\n[\s\S]*\[DONE\]/);
+  const firstSuccessAt = proxy.inference().firstSuccessAt;
+  assert.ok(firstSuccessAt > 0);
   assert.deepEqual(received[0], { body: { stream: true, max_tokens: 2048, temperature: 0.3, stream_options: { include_usage: true } }, auth: undefined });
   const failure = await chat({ temperature: 0, stream: true, max_completion_tokens: 512, stream_options: { include_usage: false } });
   assert.equal(failure.status, 429);
@@ -43,7 +45,7 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   const lastActivity = proxy.activity().lastActivity;
   await (await fetch(`${base}/v1/models`)).text();
   assert.deepEqual(proxy.activity(), { active: 0, lastActivity });
-  assert.deepEqual(proxy.inference(), { requests: 3, failed: 1, reported: 2, inputTokens: 31, outputTokens: 7, lastUsage: { inputTokens: 19, outputTokens: 3 } });
+  assert.deepEqual(proxy.inference(), { requests: 3, failed: 1, reported: 2, inputTokens: 31, outputTokens: 7, lastUsage: { inputTokens: 19, outputTokens: 3 }, firstSuccessAt });
   proxy.setInference(emptyInference);
   assert.equal(proxy.inference().requests, 0);
 });

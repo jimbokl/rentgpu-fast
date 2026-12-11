@@ -11,7 +11,7 @@ export const providerProfiles = {
   },
   vast: {
     name: "Vast.ai", currency: "USD",
-    dashboard: "https://console.vast.ai/instances/", tokenSettings: "https://console.vast.ai/manage-keys/",
+    dashboard: "https://cloud.vast.ai/instances/", tokenSettings: "https://cloud.vast.ai/manage-keys/?tab=api-keys",
   },
 } as const;
 
