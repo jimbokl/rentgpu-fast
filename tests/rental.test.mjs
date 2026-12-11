@@ -308,6 +308,60 @@ test("enforces the benchmark quote and deadline without setting up a chat engine
   assert.equal(memory.get("rental-receipts")[0].reason, "limit");
 });
 
+test("runs a timed Vast benchmark alongside a busy Teraferma session", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  await actions.set_provider("teraferma");
+  await actions.start(null);
+  await tick();
+  await tick();
+  assert.equal(actions.status().phase, "ready");
+  const work = memory.get("managed-rental");
+  const request = { minutes: 1, maxUsd: 0.4 };
+  assert.equal((await actions.start_isolated_benchmark({ ...request, maxUsd: 0.1 })).phase, "off");
+  const benchmark = await actions.start_isolated_benchmark(request);
+  assert.equal(benchmark.phase, "starting");
+  assert.equal(benchmark.ssh, null);
+  await tick();
+  assert.equal(actions.isolated_benchmark_status().ssh.host, "ssh5.vast.ai");
+  state.active = 1;
+  await tick(60_000);
+  assert.equal(actions.isolated_benchmark_status().phase, "stopping");
+  assert.equal(actions.isolated_benchmark_status().ssh, null);
+  assert.equal(state.vastDeletes, 1);
+  state.vastRemoved = true;
+  await tick();
+  assert.equal(actions.isolated_benchmark_status().phase, "off");
+  state.vastCharges = "posted";
+  assert.equal((await actions.refresh_isolated_benchmark_receipt()).receipt.totalAmount, 0.122);
+  assert.equal(actions.status().phase, "ready");
+  assert.equal(actions.status().provider, "teraferma");
+  assert.equal(actions.status().active, 1);
+  assert.deepEqual(memory.get("managed-rental"), work);
+  assert.deepEqual(state.releases, []);
+});
+
+test("recovers the ID of an isolated Vast rental when its creation response is lost", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  state.vastLostStart = true;
+  const pending = await actions.start_isolated_benchmark({ minutes: 12, maxUsd: 0.75 });
+  assert.equal(pending.phase, "starting");
+  assert.equal(pending.id, null);
+  assert.equal((await actions.start(null)).phase, "off");
+  assert.equal(state.requests.filter(([method]) => method === "PUT").length, 1);
+  await actions.stop_isolated_benchmark();
+  assert.equal(memory.get("isolated-vast-benchmark").lease.id, 33);
+  await tick();
+  assert.equal(state.vastDeletes, 1);
+  assert.equal(actions.isolated_benchmark_status().ssh, null);
+  state.vastRemoved = true;
+  await tick();
+  assert.equal(actions.isolated_benchmark_status().phase, "off");
+});
+
 test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
   const { actions, memory } = await fixture(t);
   state.requests.length = 0;

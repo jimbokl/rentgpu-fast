@@ -8,6 +8,7 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { contextWindows, defaultGeneration, generationSchema, supportsContext, withContext, type Generation } from "./generation.ts";
+import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
 import { defaultProvider, defaultRentalPlan, defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
@@ -64,8 +65,6 @@ nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
-const benchmarkPlanSchema = z.object({ minutes: z.number().int().positive(), maxUsd: z.number().positive(),
-  dflash: z.boolean().optional(), minMbps: z.number().int().positive().optional() });
 const benchmarkLeaseSchema = benchmarkPlanSchema.extend({ stopAt: z.number(), downloadUsd: z.number().nonnegative() });
 const rentalSchema = z.object({
   id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(), readyAt: z.number().optional(),
@@ -157,6 +156,10 @@ export const rpcContract = defineRpcContract({
   benchmark_access: { input: z.null(), output: z.object({ id: z.number().int().positive().nullable(),
     label: z.string(), stopAt: z.number(), ssh: z.object({ host: z.string(), user: z.literal("root"), port: z.number().int().positive() }).nullable(),
   }).nullable() },
+  start_isolated_benchmark: { input: benchmarkPlanSchema, output: isolatedBenchmarkStatusSchema },
+  isolated_benchmark_status: { input: z.null(), output: isolatedBenchmarkStatusSchema },
+  stop_isolated_benchmark: { input: z.null(), output: isolatedBenchmarkStatusSchema },
+  refresh_isolated_benchmark_receipt: { input: z.null(), output: isolatedBenchmarkStatusSchema },
   attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
   auto_stop: { input: z.boolean(), output: statusSchema },
   stop: { input: z.null(), output: statusSchema },
@@ -352,6 +355,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (!value || invalidToken) throw new Error(`Добавьте действующий API-ключ в настройках ${profile().name}.`);
     return clientFor(providerId(), value);
   };
+  const isolatedKey = "isolated-vast-benchmark";
+  const isolated = isolatedBenchmark(await bb.storage.kv.get(isolatedKey), value => bb.storage.kv.set(isolatedKey, value), () => {
+    if (!credentials.vastApiKey) throw new Error("Добавьте API-ключ Vast.ai в настройках между рабочими слотами.");
+    return clientFor("vast", credentials.vastApiKey);
+  });
   function resetBalance() {
     accountRequest = null;
     balance = null;
@@ -816,6 +824,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function prepareStart(options: StartOptions | null, model: Generation, gpu = selectedGpu, excludedOffer?: number, allowPublicQuote = false) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой GPU.");
+    if (providerId() === "vast" && isolated.hasLease()) throw new Error("Сначала завершите отдельный стенд Vast.ai.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
     if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
@@ -928,6 +937,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function configure(provider: RentalProviderId, value: string) {
     if (provider !== providerId()) throw new Error("Сначала выберите провайдера аренды.");
+    if (provider === "vast" && isolated.hasLease()) throw new Error("Остановите отдельный стенд Vast.ai перед сменой ключа.");
     const client = clientFor(provider, value);
     const account = await client.account();
     if (!account.verified || !(await client.verifySshKey?.() ?? account.sshKeySet)) {
@@ -998,6 +1008,13 @@ export default async function plugin(bb: BbPluginApi) {
       return { id: rental.id ?? null, label: rental.label, stopAt: rental.benchmark.stopAt,
         ssh: ready ? instance?.access?.ssh ?? null : null };
     },
+    start_isolated_benchmark: input => exclusive(async () => {
+      if (rental && providerId() === "vast") return { ...isolated.status(), message: "BB уже управляет рабочей арендой Vast.ai." };
+      return isolated.start(input);
+    }),
+    isolated_benchmark_status: isolated.status,
+    stop_isolated_benchmark: isolated.stop,
+    refresh_isolated_benchmark_receipt: isolated.refreshReceipt,
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
       if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");
@@ -1049,6 +1066,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         while (!signal.aborted) {
           poll();
+          isolated.poll();
           if (rental || legacyId) void refreshBalance();
           await sleep(3500, undefined, { signal }).catch(() => undefined);
         }
