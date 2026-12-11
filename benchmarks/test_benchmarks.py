@@ -1,6 +1,7 @@
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from run import MODEL
 from same_host import process_group
@@ -160,13 +162,45 @@ class BenchmarksTest(unittest.TestCase):
             candidate.write_text("".join(json.dumps(row) + "\n" for row in faster))
             report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2")
             self.assertEqual(report.returncode, 0, report.stderr)
-            self.assertIn("2.00×", report.stdout)
+            self.assertRegex(report.stdout, r"Рабочие запросы \(1\), полное время: .*2\.00×\.")
             report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2.1")
             self.assertEqual(report.returncode, 1)
             self.assertIn("Замер ниже заданной цели 2.1×.", report.stdout)
 
+            work = next(entry for entry in faster if entry["kind"] == "replay")
+            work["wall_s"] *= 2
+            candidate.write_text("".join(json.dumps(row) + "\n" for row in faster))
+            report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2")
+            self.assertEqual(report.returncode, 1, report.stderr)
+            self.assertIn("для коротких запросов: 2.00×", report.stdout)
+            self.assertRegex(report.stdout, r"Рабочие запросы \(1\), полное время: .*1\.00×\.")
+
+            baseline_rows = [json.loads(line) for line in baseline.read_text(encoding="utf-8").splitlines()]
+            next(entry for entry in baseline_rows if entry["kind"] == "replay")["correct"] = False
+            baseline.write_text("".join(json.dumps(row) + "\n" for row in baseline_rows))
+            report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2")
+            self.assertEqual(report.returncode, 1, report.stderr)
+            self.assertIn("Цель 2× по рабочим запросам не подтверждена", report.stdout)
+
 
 class SameHostTests(unittest.TestCase):
+    def test_teardown_retries_darwin_probe_while_the_process_exits(self):
+        killpg = os.killpg
+        first_probe_failed = False
+
+        def signal_group(pid, signum):
+            nonlocal first_probe_failed
+            if signum == 0 and not first_probe_failed:
+                first_probe_failed = True
+                raise PermissionError("Darwin exited-group race")
+            return killpg(pid, signum)
+
+        with patch("same_host.sys.platform", "darwin"), patch("same_host.os.killpg", side_effect=signal_group):
+            with process_group([sys.executable, "-c", "import time; time.sleep(30)"], ROOT) as model:
+                self.assertIsNone(model.poll())
+        self.assertTrue(first_probe_failed)
+        self.assertIsNotNone(model.returncode)
+
     def test_teardown_releases_the_previous_models_socket(self):
         body = (
             "import socket, time\n"

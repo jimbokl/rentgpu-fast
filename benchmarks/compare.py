@@ -63,8 +63,25 @@ def compare(baseline, candidate, target):
               f"{old['reused']} → {new['reused']} |")
     if failed:
         print("\nКандидат не прошёл проверки: " + ", ".join(failed))
-    misses_target = target is not None and overall < target
-    if misses_target:
+
+    target_speedup = overall
+    replays = [(old, new) for old, new in zip(before, after) if old["kind"] == "replay"]
+    if replays:
+        target_speedup = None
+        if all(old["correct"] and new["correct"] for old, new in replays):
+            baseline_time = sum(old["wall_s"] for old, _ in replays)
+            candidate_time = sum(new["wall_s"] for _, new in replays)
+            if not (math.isfinite(baseline_time) and math.isfinite(candidate_time) and baseline_time > 0 and candidate_time > 0):
+                raise ValueError("Для сравнения рабочих запросов нужно положительное измеренное время обоих прогонов.")
+            target_speedup = baseline_time / candidate_time
+            print(f"\nРабочие запросы ({len(replays)}), полное время: {baseline_time:.2f} → {candidate_time:.2f} с, {target_speedup:.2f}×.")
+        else:
+            print("\nДля замера ускорения все рабочие проверки должны пройти на обеих сборках.")
+
+    misses_target = target is not None and (target_speedup is None or target_speedup < target)
+    if misses_target and target_speedup is None:
+        print(f"Цель {target:g}× по рабочим запросам не подтверждена.")
+    elif misses_target:
         print(f"\nЗамер ниже заданной цели {target:g}×.")
     return bool(failed) or misses_target
 
@@ -73,7 +90,8 @@ def main():
     parser = argparse.ArgumentParser(description="Сравнить два прогона Strata или Seppia с одинаковыми запросами.")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--min-speedup", type=float)
+    parser.add_argument("--min-speedup", type=float,
+                        help="Цель по полному времени рабочих запросов из --replay либо по пропускной способности коротких запросов.")
     args = parser.parse_args()
     if args.min_speedup is not None and (not math.isfinite(args.min_speedup) or args.min_speedup <= 0):
         parser.error("--min-speedup должен быть положительным числом")

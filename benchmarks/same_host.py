@@ -63,6 +63,10 @@ def process_group(command, cwd, out=None):
                 os.killpg(process.pid, 0)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                # Darwin can briefly report EPERM while a signalled group exits.
+                if sys.platform != "darwin":
+                    raise
             time.sleep(0.1)
         else:
             with suppress(ProcessLookupError):
