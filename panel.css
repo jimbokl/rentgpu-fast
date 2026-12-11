@@ -190,6 +190,15 @@
 .rentgpu-download progress::-webkit-progress-bar { background: var(--rental-track); }
 .rentgpu-download progress::-webkit-progress-value { background: var(--rental-green); border-radius: 3px; }
 .rentgpu-download progress::-moz-progress-bar { background: var(--rental-green); border-radius: 3px; }
+.rentgpu-download progress:indeterminate {
+  background: repeating-linear-gradient(120deg, var(--rental-track) 0 8px, var(--rental-green) 8px 16px);
+  animation: rentgpu-progress 1s linear infinite;
+}
+.rentgpu-download progress:indeterminate::-webkit-progress-bar { background: transparent; }
+@keyframes rentgpu-progress { to { background-position: 18.5px 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .rentgpu-download progress:indeterminate { animation: none; }
+}
 
 .rentgpu-fields { display: grid; gap: 12px; margin-top: 17px; }
 .rentgpu-field { display: block; min-width: 0; font-weight: 620; }

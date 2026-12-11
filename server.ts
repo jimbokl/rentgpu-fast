@@ -953,7 +953,24 @@ export default async function plugin(bb: BbPluginApi) {
     return readStatus();
   });
   async function saveGeneration(value: Generation) {
-    if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
+    if (rental) {
+      if (!rental.verified || rental.stopping || rental.cancelPending || rental.benchmark) {
+        throw new Error("Лимит генерации можно изменить после готовности сервера.");
+      }
+      const current = rental.generation ?? defaultGeneration;
+      if (value.context !== current.context || value.dflash !== current.dflash || value.temperature !== current.temperature) {
+        throw new Error("Во время аренды можно изменить только лимит генерации. Остальные параметры доступны между арендами.");
+      }
+      const next = withContext({ ...generation, maxOutput: value.maxOutput }, generation.context);
+      await syncPi(value, rental.engine ?? selectedEngine);
+      await store({ ...rental, generation: value });
+      proxy.setGeneration(value);
+      await bb.storage.kv.set(optionsKey, next);
+      generation = next;
+      message = null;
+      return;
+    }
+    if (legacyId) throw new Error("Изменить параметры можно между арендами.");
     if (selectedEngine === seppiaDflashProfile) value = { ...withContext(value, generation.context), dflash: generation.dflash };
     const model = generationFor(selectedEngine, value);
     await syncPi(model, selectedEngine);

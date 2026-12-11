@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { agentLimitSchema, agentLimits, contextWindows, engineLabels, engineSchema, longStrataContext, seppiaDflashProfile, supportsContext, withContext, type AgentLimit, type EngineProfile } from "./generation";
+import { agentLimitSchema, agentLimits, contextWindows, engineLabels, engineSchema, longStrataContext, maxGenerationOutput, seppiaDflashProfile, supportsContext, withContext, type AgentLimit, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import { pendingCommand } from "./thread-activity";
@@ -135,7 +135,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   }, []);
   const engine = status?.engine ?? status?.selectedEngine ?? "strata";
   const fixedProfile = engine === seppiaDflashProfile;
-  const options = status && (draft && status.phase === "off"
+  const options = status && (draft && (status.phase === "off" || status.phase === "ready")
     ? withContext(draft, status.generation.context) : status.generation);
   const plan = draftPlan ?? status?.plan;
   function clearQuotes() {
@@ -204,7 +204,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       if ((action === "start" || action === "generation") && draft && options) {
         const next = await rpc.call("generation", options);
         setStatus(next);
-        if (next.message) return;
+        if (next.message && (next.phase !== "ready" || next.generation.maxOutput !== options.maxOutput)) return;
         setDraft(null);
       }
       if (action === "generation") return;
@@ -236,6 +236,9 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const requests = status?.requestActivity;
   const waiting = status && requests ? status.active - requests.queued - requests.streaming - requests.paused : 0;
   const live = status?.phase === "ready" ? liveStage(status) : null;
+  const preparing = status?.phase === "starting" || status?.phase === "restoring" || status?.phase === "loading";
+  const progressLabel = status?.download == null ? "Подготовка сервера" : "Загрузка весов";
+  const panelMessage = preparing && status?.download == null ? null : status?.message;
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : live?.panel ?? (status ? descriptions[status.phase] : "Проверяем аренду");
   return <section className={`rentgpu-panel${compact ? " rentgpu-panel--compact" : ""}`}>
     <header className="rentgpu-heading">
@@ -270,16 +273,17 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       {status.balanceUnavailable && <p className="rentgpu-overview-note" role="status">
         {balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"}
       </p>}
-      {status.download != null && !status.ready && status.phase !== "stopping" && <section className="rentgpu-download" aria-label="Загрузка весов Qwen4">
+      {preparing && <section className="rentgpu-download" aria-label={progressLabel}>
         <div className="rentgpu-download-label">
-          <span>Загрузка весов</span><strong>{Math.floor(status.download * 100)}%</strong>
+          <span>{progressLabel}</span>
+          {status.download != null && <strong>{Math.floor(status.download * 100)}%</strong>}
         </div>
-        <progress value={status.download} max={1} aria-label="Прогресс загрузки основных весов Qwen4" />
-        <p>
+        <progress value={status.download ?? undefined} max={1} aria-label={progressLabel} />
+        {status.download == null ? status.message && <p role="status">{status.message}</p> : <p>
           {status.download >= 1 ? "Веса скачаны. Подготовка модели…" : status.downloadEtaSeconds != null && status.downloadMbps != null
             ? `${money.format(status.downloadMbps)} Мбит/с · около ${countdown(status.downloadEtaSeconds * 1000, 0)} до конца загрузки`
             : "Оцениваем оставшееся время по скорости загрузки…"}
-        </p>
+        </p>}
       </section>}
     </section>}
     {status && <div className="rentgpu-fields">
@@ -402,15 +406,15 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </label>
       <button className={button} disabled={Boolean(busy) || !secret.trim()}>{busy === "configure" ? "Проверяем токен…" : "Подключить токен"}</button>
     </form>}
-    {(error || status?.message) && <p role="status" className="mb-4 text-sm">{error || status?.message}</p>}
-    {status?.phase === "off" && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
+    {(error || panelMessage) && <p role="status" className="mb-4 text-sm">{error || panelMessage}</p>}
+    {(status?.phase === "off" || status?.phase === "ready") && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
       <summary className="cursor-pointer font-medium">Настройки модели</summary>
       <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("generation"); }}>
         <div className="grid grid-cols-2 gap-3">
-          <label>Лимит ответа, токенов
-            <input className={control} type="number" min="128" max={Math.min(32768, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
+          <label>Размышление и ответ, токенов
+            <input className={control} type="number" min="128" max={Math.min(maxGenerationOutput, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
           </label>
-          <label>Температура по умолчанию
+          {status.phase === "off" && <><label>Температура по умолчанию
             <input className={control} type="number" min="0" max="2" step="any" value={options.temperature ?? ""} placeholder="Авто" disabled={Boolean(busy)} onChange={event => setDraft({ ...options, temperature: event.target.value === "" ? null : Number(event.target.value) })} />
           </label>
           <label>DFlash2
@@ -421,7 +425,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
               <option value="on">Включён</option>
               <option value="off">Выключен</option>
             </select>
-          </label>
+          </label></>}
         </div>
         <div className="mt-3 flex gap-2">
           <button className={button} disabled={!draft || Boolean(busy)}>Сохранить параметры</button>
@@ -430,7 +434,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </form>
     </details>}
     {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
-      {gpuProfiles[status.gpuModel].label} · {tokens.format(options.context)} токенов контекста · до {tokens.format(options.maxOutput)} в ответе
+      {gpuProfiles[status.gpuModel].label} · {tokens.format(options.context)} токенов контекста · до {tokens.format(options.maxOutput)} на размышление и ответ
     </p>}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>

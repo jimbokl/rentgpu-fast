@@ -15,9 +15,10 @@ export const agentLimits = [1, 2, 3] as const;
 export const agentLimitSchema = z.literal(agentLimits);
 export type AgentLimit = z.infer<typeof agentLimitSchema>;
 export const defaultAgentLimit: AgentLimit = 3;
+export const maxGenerationOutput = 65536;
 export const generationSchema = z.object({
   context: z.literal(contextWindows),
-  maxOutput: z.number().int().min(128).max(32768),
+  maxOutput: z.number().int().min(128).max(maxGenerationOutput),
   temperature: z.number().min(0).max(2).nullable(),
   dflash: z.boolean(),
 }).refine(value => value.maxOutput < value.context, { path: ["maxOutput"], message: "Лимит ответа должен быть меньше контекстного окна." });

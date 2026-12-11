@@ -278,10 +278,10 @@ test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t 
   assert.equal(dedicated.models[0].contextWindow, 204800);
   assert.equal(dedicated.models[0].id, model);
   for (const [context, label] of [[409600, "400K"], [1048576, "1M"], [204800, "200K"]]) {
-    run(["--profile", "seppia-dflash2", "--context", String(context), "--max-tokens", String(options.maxTokens)]);
+    run(["--profile", "seppia-dflash2", "--context", String(context), "--max-tokens", "65536"]);
     const current = JSON.parse(await readFile(piFile, "utf8")).providers["rentgpu-seppia-dflash2"].models[0];
     assert.equal(current.contextWindow, context);
-    assert.equal(current.maxTokens, options.maxTokens);
+    assert.equal(current.maxTokens, 65536);
     assert.ok(current.name.endsWith(label));
   }
 });

@@ -599,6 +599,39 @@ test("saves the agent limit while a 400K Seppia rental is active", async t => {
   assert.deepEqual(state.releases, []);
 });
 
+test("saves a 64K output limit for ready Seppia without restarting inference", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_engine("seppia-dflash2");
+  await actions.set_context(409600);
+  await actions.start(null);
+  state.drafter = "dflash2";
+  state.healthContext = 409600;
+  await tick();
+  await tick();
+  const before = actions.status();
+  assert.equal(before.phase, "ready");
+  assert.equal(before.generation.context, 409600);
+  state.active = 1;
+  const requestCount = state.requests.length;
+  const commandCount = state.commands.length;
+  const status = await actions.generation({ ...before.generation, maxOutput: 65536 });
+  assert.equal(status.phase, "ready");
+  assert.equal(status.serverId, before.serverId);
+  assert.equal(status.billingAt, before.billingAt);
+  assert.equal(status.active, 1);
+  assert.equal(status.generation.maxOutput, 65536);
+  assert.deepEqual(state.generation, status.generation);
+  assert.deepEqual(memory.get("managed-rental").generation, status.generation);
+  assert.equal(memory.get("generation-options").maxOutput, 65536);
+  assert.equal(state.requests.length, requestCount);
+  const [sync] = state.commands.slice(commandCount);
+  assert.equal(sync[0], "/usr/bin/python3");
+  assert.deepEqual(sync.slice(-6), ["--context", "409600", "--max-tokens", "65536", "--profile", "seppia-dflash2"]);
+  const rejection = await actions.generation({ ...status.generation, context: 1048576 });
+  assert.match(rejection.message, /во время аренды можно изменить только лимит/i);
+  assert.deepEqual(rejection.generation, status.generation);
+});
+
 test("keeps the Seppia profile separate and waits for active DFlash2 at 200K", async t => {
   const { actions, tick, memory } = await fixture(t);
   const previous = { ...options, context: 1048576 };
