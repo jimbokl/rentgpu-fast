@@ -64,16 +64,20 @@ nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
+const benchmarkPlanSchema = z.object({ minutes: z.number().int().positive(), maxUsd: z.number().positive(), dflash: z.boolean().optional() });
+const benchmarkLeaseSchema = benchmarkPlanSchema.extend({ stopAt: z.number(), downloadUsd: z.number().nonnegative() });
 const rentalSchema = z.object({
   id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(), readyAt: z.number().optional(),
   rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
-  idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
+  idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network", "limit"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
   generation: generationSchema.optional(), gpuModel: gpuModelSchema.optional(), stopAttemptedAt: z.number().optional(),
   provider: providerSchema.optional(), label: z.string().optional(), cancelPending: z.boolean().optional(),
+  benchmark: benchmarkLeaseSchema.optional(),
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
+type StartOptions = z.infer<typeof rebuildSchema> & { benchmark?: z.infer<typeof benchmarkPlanSchema> };
 const preflightOptions = rebuildSchema.extend({ dflash: z.boolean().optional() });
 const comparisonOptions = preflightOptions.pick({ dflash: true, minMbps: true });
 const comparisonSchema = z.object({
@@ -113,7 +117,7 @@ const receiptSchema = z.object({
   id: z.number().int().positive(), provider: providerSchema, requestedGpu: gpuModelSchema, reportedGpu: z.string().nullable(),
   engine: engineSchema.nullable(), context: z.literal(contextWindows).nullable(),
   requestedAt: z.number(), billingAt: z.number().nullable(), readyAt: z.number().nullable(), stoppedAt: z.number(),
-  reason: z.enum(["manual", "idle", "setup", "network", "external"]),
+  reason: z.enum(["manual", "idle", "setup", "network", "limit", "external"]),
   rentalAmount: z.number().nullable(), trafficAmount: z.number().nullable(), inference: inferenceSchema,
   totalAmount: z.number().optional(), chargesCheckedAt: z.number().nonnegative().optional(),
 });
@@ -123,7 +127,7 @@ const statusSchema = z.object({
   engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
-  phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
+  phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
   balanceRub: z.number().nullable(), balanceCheckedAt: z.number().nullable(), balanceUnavailable: z.boolean(),
@@ -147,6 +151,10 @@ export const rpcContract = defineRpcContract({
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
   compare_providers: { input: z.null().or(comparisonOptions), output: comparisonSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
+  start_benchmark: { input: benchmarkPlanSchema, output: statusSchema },
+  benchmark_access: { input: z.null(), output: z.object({ id: z.number().int().positive().nullable(),
+    label: z.string(), stopAt: z.number(), ssh: z.object({ host: z.string(), user: z.literal("root"), port: z.number().int().positive() }).nullable(),
+  }).nullable() },
   attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
   auto_stop: { input: z.boolean(), output: statusSchema },
   stop: { input: z.null(), output: statusSchema },
@@ -442,17 +450,17 @@ export default async function plugin(bb: BbPluginApi) {
     const balanceAmount = invalidToken ? null : balance?.amount ?? null;
     return {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
-      engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
+      engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
-      phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
+      phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
       hourlyRub: rubles ? displayedInstance?.hourly ?? null : null, costRub: rubles ? displayedInstance?.cost ?? null : null,
       trafficRub: rubles ? displayedInstance?.traffic ?? null : null, balanceRub: rubles ? balanceAmount : null,
       hourlyAmount: displayedInstance?.hourly ?? null, costAmount: displayedInstance?.cost ?? null,
       trafficAmount: displayedInstance?.traffic ?? null, balanceAmount,
       balanceCheckedAt: invalidToken ? null : balance?.checkedAt ?? null, balanceUnavailable,
-      billing: instance?.billing ?? null, billingAt, deadline: billingAt === null ? null : billingAt + hour,
+      billing: instance?.billing ?? null, billingAt, deadline: rental?.benchmark?.stopAt ?? (billingAt === null ? null : billingAt + hour),
       idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
       idleDisabled: rental?.idleDisabled === true,
       message: rental?.failure ?? message ?? setupMessage ?? (instance?.note === "Сервер готов" && !isReady ? null : instance?.note) ?? instance?.stage_note ?? null, lastStop,
@@ -601,11 +609,11 @@ export default async function plugin(bb: BbPluginApi) {
     await api().stop(current.id, current.verified === true && !current.rebuild, current.label);
   }
 
-  async function requestStop(reason: "manual" | "idle" | "setup" | "network") {
+  async function requestStop(reason: "manual" | "idle" | "setup" | "network" | "limit") {
     const current = rental;
     if (!current || !canStop()) return;
     if (!current.id) {
-      if (reason === "manual") await store({ ...current, cancelPending: true });
+      if (reason === "manual" || reason === "limit") await store({ ...current, cancelPending: true, stopping: reason });
       return;
     }
     const activity = proxy.activity();
@@ -632,12 +640,14 @@ export default async function plugin(bb: BbPluginApi) {
       legacyId = null;
     }
     if (!rental) return;
+    if (rental.benchmark && Date.now() >= rental.benchmark.stopAt && canStop()) await requestStop("limit");
+    if (!rental) return;
     if (!rental.id) {
       const active = (await client.list(rental.label)).filter(srv => rental?.provider === "vast" || matching(srv) && srv.gpu === (rental?.gpuModel ?? defaultGpu));
       const requestTime = rental.requestedAt;
       const found = active.filter(srv => rental?.provider === "vast" || srv.created_at == null || Date.parse(srv.created_at) >= requestTime - 10_000);
       if (found.length === 1) {
-        await store({ ...rental, id: found[0].id, ...(rental.cancelPending && { stopping: "manual" as const }) });
+        await store({ ...rental, id: found[0].id, ...(rental.cancelPending && { stopping: rental.stopping ?? "manual" as const }) });
       }
       else if (active.length === 0 && Date.now() - requestTime > pendingWait) {
         await store(null);
@@ -668,7 +678,7 @@ export default async function plugin(bb: BbPluginApi) {
       await persistMeter(stopped.id).catch(() => undefined);
       await recordReceipt(rental, stopped, stopped.gpu ?? previousGpu, stoppedAt);
       previousInstance = stopped;
-      lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
+      lastStop = rental.stopping === "manual" || rental.stopping === "idle" ? rental.stopping : null;
       const networkFailure = `Скорость сети оказалась ниже ${minMbps} Мбит/с. Сервер остановлен.`;
       message = rental.stopping === "network" ? networkFailure : rental.failure ?? stopped.error ?? null;
       await store(null);
@@ -717,6 +727,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (rental.provider === "vast" && instance.error) setupFailure = instance.error;
     if (setupFailure) {
       await requestStop("setup");
+      return;
+    }
+    if (rental.benchmark) {
+      const { minutes, maxUsd, downloadUsd } = rental.benchmark;
+      if (instance.hourly != null && instance.hourly * minutes / 60 + downloadUsd > maxUsd) {
+        await requestStop("limit");
+      }
       return;
     }
     if (rental.rebuild && !rental.verified && rental.billingAt && Date.now() - rental.billingAt >= setupLimit) {
@@ -778,7 +795,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { gpuModel, plan: currentPlan, usdRub, minMbps, checkedAt: Date.now(), quotes };
   }
 
-  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, model: Generation, gpu = selectedGpu, excludedOffer?: number, allowPublicQuote = false) {
+  async function prepareStart(options: StartOptions | null, model: Generation, gpu = selectedGpu, excludedOffer?: number, allowPublicQuote = false) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой GPU.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
@@ -786,13 +803,15 @@ export default async function plugin(bb: BbPluginApi) {
     if (!supportsGpu(engine, gpu)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
     const hardware = gpuProfiles[gpu];
     const config = engineFiles[engine];
-    try { await Promise.all([access(key), access(piConfig), ...config.files.map(file => access(`${config.local}/${file}`))]); }
+    const benchmark = options?.benchmark;
+    const paths = benchmark ? [key] : [key, piConfig, ...config.files.map(file => `${config.local}/${file}`)];
+    try { await Promise.all(paths.map(file => access(file))); }
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
     const publicQuote = allowPublicQuote && (!token() || invalidToken);
     const client = publicQuote ? clientFor(providerId()) : api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
     const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
-    const billedHours = (plan.workMinutes + plan.setupMinutes) / 60;
+    const billedHours = (benchmark?.minutes ?? (plan.workMinutes + plan.setupMinutes)) / 60;
     const [existing, catalog, account, sshKeySet] = await Promise.all([
       publicQuote ? [] : client.list(),
       client.compatibleOffers(gpu, diskGb, minMbps, downloadGb, billedHours),
@@ -806,7 +825,8 @@ export default async function plugin(bb: BbPluginApi) {
     const rateLimit = rubles ? ` до ${hardware.hourlyCap} ₽/ч` : "";
     if (!offers.length) throw new Error(`Свободной ${hardware.label} от ${minMbps} Мбит/с${rateLimit} с указанными тарифами сейчас нет.`);
     const costForFirstHour = (offer: (typeof offers)[number]) => offer.hourly + offer.download;
-    const affordable = offers.filter(offer => account && costForFirstHour(offer) <= account.balance);
+    const affordable = offers.filter(offer => account && costForFirstHour(offer) <= account.balance
+      && (!benchmark || billedHours * offer.hourly + offer.download <= benchmark.maxUsd));
     affordable.sort((a, b) => Number(b.networkMbps >= defaultMinMbps) - Number(a.networkMbps >= defaultMinMbps));
     if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
     const best = (publicQuote ? offers[0] : affordable[0]) ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
@@ -814,7 +834,8 @@ export default async function plugin(bb: BbPluginApi) {
     const costs = estimateSprint(billedHours, plan.sessionsPerWeek, best.hourly, best.download);
     const estimate = rubles ? `${Math.ceil(firstHour)} ₽` : `$${(Math.ceil(firstHour * 100) / 100).toFixed(2)}`;
     const problem = publicQuote ? `Котировка из каталога. Подключите аккаунт ${profile().name} перед запуском.`
-      : affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${estimate} на балансе.`;
+      : affordable.length ? null : benchmark ? "В пределах бюджета замера сейчас нет подходящей машины."
+        : `Для часа аренды и загрузки весов нужно около ${estimate} на балансе.`;
     return { client, engine, minMbps, affordable, preview: {
       provider: providerId(), plan,
       estimate: { ...costs, coversSession: account ? account.balance >= costs.session : null },
@@ -825,12 +846,15 @@ export default async function plugin(bb: BbPluginApi) {
     } };
   }
 
-  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation, gpu = selectedGpu) {
+  async function start(options: StartOptions | null, excludedOffer?: number, model = generation, gpu = selectedGpu) {
     if (rental || legacyId) return readStatus();
     const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model, gpu, excludedOffer);
     if (preview.problem) throw new Error(preview.problem);
-    await syncPi(model);
-    proxy.setGeneration(model);
+    const benchmark = options?.benchmark;
+    if (!benchmark) {
+      await syncPi(model);
+      proxy.setGeneration(model);
+    }
     previousInstance = null;
     lastStop = null;
     message = null;
@@ -847,8 +871,10 @@ export default async function plugin(bb: BbPluginApi) {
     const provider = providerId();
     for (const offer of affordable.slice(0, 5)) {
       const label = `rentgpu-fast-${randomUUID()}`;
+      const requestedAt = Date.now();
       const pending: Rental = {
-        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model, gpuModel: gpu,
+        requestedAt, minMbps, rebuild: true, offerId: offer.id, generation: model, gpuModel: gpu,
+        ...(benchmark ? { benchmark: { ...benchmark, stopAt: requestedAt + benchmark.minutes * 60_000, downloadUsd: offer.download } } : { engine }),
         provider, ...(provider === "vast" && { label }),
         ...(excludedOffer !== undefined && { retriedNetwork: true }),
       };
@@ -941,6 +967,18 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }),
     start: options => safely(() => start(options)),
+    start_benchmark: benchmark => safely(async () => {
+      if (providerId() !== "vast") throw new Error("Для замера выберите Vast.ai.");
+      const model = withContext({ ...generation, dflash: benchmark.dflash ?? true }, 204800);
+      await start({ rebuild: true, benchmark }, undefined, model, defaultGpu);
+    }),
+    benchmark_access: async () => {
+      if (!rental?.benchmark || !rental.label) return null;
+      const ready = !rental.stopping && !rental.cancelPending && instance?.id === rental.id && instance?.status === "running"
+        && instance.gpu === defaultGpu && instance.gpu_count === 1;
+      return { id: rental.id ?? null, label: rental.label, stopAt: rental.benchmark.stopAt,
+        ssh: ready ? instance?.access?.ssh ?? null : null };
+    },
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
       if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");

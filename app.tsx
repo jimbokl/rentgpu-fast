@@ -17,6 +17,7 @@ const descriptions: Record<Status["phase"], string> = {
   loading: "Qwen4 загружает модель",
   ready: "Qwen4 готова. Выберите Pi, Freehand или OpenCode в чате BB.",
   reconnecting: "BB восстанавливает SSH-туннель",
+  benchmark: "Аренда для сравнительного замера",
   stopping: "Сохраняем рабочую папку и останавливаем сервер",
 };
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -305,7 +306,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       {canQuote && <button className={button} onClick={() => void act("compare_providers")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "compare_providers" ? "Сравниваем цены…" : "Сравнить провайдеров"}</button>}
       <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
-      {status?.canStop && status.serverId != null && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
+      {status?.canStop && status.serverId != null && status.phase !== "benchmark" && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
     {status?.phase === "off" && comparison && <ProviderComparison comparison={comparison} />}
     {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
@@ -391,7 +392,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <div role="timer" aria-label="Время аренды" className="font-mono text-3xl tabular-nums">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</div>
       <p className="mt-1 text-sm text-muted-foreground">Время платной аренды</p>
     </div>}
-    <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Модель обрабатывает запрос. Отсчёт простоя приостановлен." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
+    <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.phase === "benchmark" && status.deadline != null ? `До остановки стенда ${countdown(status.deadline, now)}` : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Модель обрабатывает запрос. Отсчёт простоя приостановлен." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
     {status?.hourlyAmount != null && <p className="mt-2 text-sm text-muted-foreground">{formatMoney.format(status.hourlyAmount)}/ч{total != null && (status.costAmount != null || status.trafficAmount != null) ? ` · всего ${formatMoney.format(total)}` : ""}{status.trafficAmount != null ? ` · из них трафик ${formatMoney.format(status.trafficAmount)}` : ""}</p>}
     {status && <a className="mt-3 inline-block text-sm underline" href={status.dashboard} target="_blank" rel="noreferrer">{status.serverId ? `Аренда #${status.serverId}` : `Кабинет · ${providerName}`}</a>}
   </section>;
@@ -408,7 +409,7 @@ export default definePluginApp(app => {
     id: "gpu-rental", title: "RentGPU Fast", icon: "Timer", group: "teraferma", placement: "header",
     useData: () => useRentalStatus().status,
     item: ({ experimental_panel, navigate, data }) => ({
-      label: data?.ready ? "GPU · готова" : data?.phase === "stopping" ? "GPU · остановка" : data?.phase === "off" ? "GPU · выключена" : data?.phase === "reconnecting" ? "GPU · соединение" : data ? "GPU · загрузка" : "RentGPU Fast", icon: "Timer", run() {
+      label: data?.ready ? "GPU · готова" : data?.phase === "stopping" ? "GPU · остановка" : data?.phase === "off" ? "GPU · выключена" : data?.phase === "benchmark" ? "GPU · замер" : data?.phase === "reconnecting" ? "GPU · соединение" : data ? "GPU · загрузка" : "RentGPU Fast", icon: "Timer", run() {
         if (!experimental_panel.toggleTab({ tab: rentalTab })) navigate.toPluginPanel("session");
       },
     }),

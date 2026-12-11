@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "driver": "615.71.09",
+  "memory_mib": "24564",
+  "context": 204800,
+  "drafting": "dflash2",
+  "sources": {
+    "shared-weights.sh": "b5cd1d14ced5122c4621062af9e1fffa723845b00b1c4fad5f80de6c1b53ecdb",
+    "benchmarks/same_host.py": "d6db9606bead96fe1ed1a46506c99367398fafcd60674e878bb190ad546656d4",
+    "benchmarks/run.py": "08f9393df81a538d76d6e2bf7067db812f1fa71b4e262ac6c94933567734caca",
+    "benchmarks/compare.py": "eb5f048d478f8c326b72b8436ed18f4dda5e1145355575f5e9c26bb63270b6ad",
+    "strata/setup-cloud.sh": "9dc1d7af17a2eb31805755fa8412f295882f8228e6b26b7d4ea99810e7e79019",
+    "strata/prepare-cloud.sh": "dac041464c38f5aac84d6d94bf331a58b206507d379f3f73a1db60863a99e91a",
+    "strata/start-cloud.sh": "4ef235e7e1342c62e364c1b38459b7dcc1bb8d5ab485755f0188f479ccff09f7",
+    "strata/profile.json": "35c2754d3b33e764ec8810c65ee82bc4b1d5539fff581cbc702f3a9eaf583743",
+    "cloud/setup-cloud.sh": "bcf3856c3616ef81c2e302765b80d46b70a1e8e9c2d0245bbe816dd8e5e40986",
+    "cloud/prepare-cloud.sh": "b8fb8465e9710efebd0a36fca7c09c08452c103b364505d2a2a3fe34857105aa",
+    "cloud/start-cloud.sh": "bc5e60e123b9b9dccb3823879fb440c3d6ee7376e57a320f754b00bead648834",
+    "cloud/range-download.py": "0925208ff88768662aa31ecfca31f425992929854e6d852461145c02f96fa8cb",
+    "cloud/shard-sizes.txt": "a973bcf6da7d2db65df87bae604345d89ad773f0ae5558c25a8f5864bfd29bb4",
+    "cloud/runtime.sha256": "83516b9339f816283d21b49972a8f58b8405fd1ae261d70f0c77b854a5c4b36f"
+  },
+  "replay_sha256": "d88fb810b29951105fcb9ad8fc76414424420dca6aa8c63d32dc900dab66add4",
+  "profiles": {
+    "strata": [
+      {
+        "name": "strata",
+        "status": "complete",
+        "stage": "gpu_idle",
+        "seconds": {
+          "prepare": 297.65,
+          "readiness": 15.061,
+          "benchmark": 48.088,
+          "gpu_idle": 3.849
+        },
+        "result_sha256": "28e640be5368d252fabdaad99866e1a6a581840daf1618c58186bede87cc7784"
+      }
+    ],
+    "seppia": [
+      {
+        "name": "seppia",
+        "status": "complete",
+        "stage": "gpu_idle",
+        "seconds": {
+          "prepare": 24.73,
+          "readiness": 7.051,
+          "benchmark": 37.554,
+          "gpu_idle": 2.646
+        },
+        "result_sha256": "594089311423e89a2163f33500d566c059dccebaf14082e9fb61c220dd8cb86f"
+      }
+    ]
+  }
+}

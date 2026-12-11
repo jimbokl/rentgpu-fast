@@ -252,6 +252,34 @@ test("recovers a lost Vast launch by its exact label and refuses to delete a for
   assert.equal(state.vastDeletes, 1);
 });
 
+test("enforces the benchmark quote and deadline without setting up a chat engine", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  const limited = await actions.start_benchmark({ minutes: 30, maxUsd: 0.4 });
+  assert.equal(limited.phase, "off");
+  assert.match(limited.message, /в пределах бюджета замера/i);
+  assert.equal(state.vastLabel, null);
+  const started = await actions.start_benchmark({ minutes: 30, maxUsd: 0.75 });
+  assert.equal(started.phase, "benchmark");
+  assert.equal(started.deadline, state.now + 30 * 60_000);
+  assert.equal(started.engine, null);
+  assert.equal((await actions.benchmark_access()).ssh, null);
+  await tick();
+  assert.deepEqual((await actions.benchmark_access()).ssh, { host: "ssh5.vast.ai", user: "root", port: 33001 });
+  assert.ok(state.commands.length === 0);
+  assert.equal(state.accepting, false);
+  await tick(30 * 60_000);
+  assert.equal(actions.status().phase, "stopping");
+  assert.equal(state.vastDeletes, 1);
+  assert.equal((await actions.benchmark_access()).ssh, null);
+  state.vastRemoved = true;
+  await tick();
+  assert.equal(actions.status().phase, "off");
+  assert.equal(await actions.benchmark_access(), null);
+  assert.equal(memory.get("rental-receipts")[0].reason, "limit");
+});
+
 test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
   const { actions, memory } = await fixture(t);
   state.requests.length = 0;
