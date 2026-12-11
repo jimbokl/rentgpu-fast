@@ -18,7 +18,7 @@ cd rentgpu-fast
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
-The estimate includes one hour of GPU and disk plus transfer for approximately 31.5 GB of model and draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
+The estimate includes one hour of GPU and disk plus transfer for about 30.88 GB of model weights. Enabling DFlash2 adds 0.79 GB of draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
 To use **Microsoft Freehand · RentGPU Fast** instead of Pi, run `./install-freehand.sh` with `uv` installed and select the provider in a new BB chat. Freehand connects to the same loopback endpoint via ACP and runs commands with your account's permissions. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md)
 

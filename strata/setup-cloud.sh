@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-cd /workspace/qwen4-strata
+cd -- "$(dirname -- "$0")"
 root="$PWD"
+drafting=${1:-dflash2}
+case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 revision=6ce175a499e5a9d93d01f63e033b38f717b15391
 control_tag=v0.2.28
 model_revision=d1875049ba9425a0ba3f5bedda092bf4e8c743a1
 model_root="https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/$model_revision/UD-Q3_K_XL"
+draft_root="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
 model_dir=model/UD-Q3_K_XL
 shard=Qwen4-35B-A3B-abliterated-UD-Q3_K_XL
 trunk=qwen4-abliterated-q3-trunk40.gguf
-mkdir -p "$model_dir" build bin cache/wide64-200k-spill dflash-trial/radixark control logs state
+mkdir -p "$model_dir" build bin cache/wide64-200k-spill control logs state
 log(){ printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 verify(){ echo "$2  $1" | sha256sum --status -c -; }
 fetch(){
@@ -29,8 +32,11 @@ fetch(){
   fetch "$model_root/$shard-00002-of-00002.gguf" "$model_dir/$shard-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 )& b=$!
 (
-  fetch 'https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors' dflash-trial/radixark/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
-  fetch 'https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json' dflash-trial/radixark/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+  if [[ "$drafting" == dflash2 ]]; then
+    mkdir -p dflash-trial/radixark
+    fetch "$draft_root/model.safetensors" dflash-trial/radixark/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
+    fetch "$draft_root/config.json" dflash-trial/radixark/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+  fi
 )& d=$!
 (
   archive=strata-control-0.1.75.2-linux-x86_64.tar.gz
@@ -46,14 +52,17 @@ fetch(){
     git -C "$1" checkout -q --detach FETCH_HEAD
   }
   fetch_code conversion "$control_tag"
-  if [[ ! -f source/engine/CMakeLists.txt ]]; then
-    archive=/tmp/tera-wide64-source.tar.gz
+)& g=$!
+(
+  if [[ ! -f "source/.extracted-$revision" ]]; then
+    archive=tera-wide64-source.tar.gz
     fetch "https://codeload.github.com/Niko1221/Strata/tar.gz/$revision" "$archive" 38322e4dbe34ceec92b1b917c0dfbc4fb2b3cea9d548aa6db88b45535e6a0a2d
     mkdir -p source
     tar -xzf "$archive" -C source --strip-components=1
+    : > "source/.extracted-$revision"
   fi
-  log 'Source revisions ready'
-)& g=$!
+  log 'Engine sources ready'
+)& s=$!
 find_nvcc(){
   if [[ -x /usr/local/cuda-12.8/bin/nvcc ]]; then
     printf '%s\n' /usr/local/cuda-12.8/bin/nvcc
@@ -81,19 +90,25 @@ find_nvcc(){
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8
     nvcc_path=$(find_nvcc)
   fi
+)& tools=$!
+wait "$s"
+wait "$tools"
+(
   export LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-  mkdir -p build
-  timeout 120 bash -c 'while [[ ! -f source/engine/CMakeLists.txt ]]; do sleep 2; done'
+  nvcc_path=$(find_nvcc)
   arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.\r ')
   log "Building exact Wide-64 revision for sm_$arch with $nvcc_path"
-  cmake -S source/engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  jobs=$(nproc)
+  if ((jobs > 8)); then jobs=8; fi
+  if ! cmake -S source/engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_CUDA_COMPILER=$nvcc_path" "-DCMAKE_CUDA_ARCHITECTURES=$arch-real" \
     -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite \
     -DSTRATA_WINDOW_MAX_T=64 -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_CONVERSATION_TESTS=OFF \
-    -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_INKLING=OFF > logs/configure.log 2>&1
-  jobs=$(nproc)
-  if ((jobs > 8)); then jobs=8; fi
-  cmake --build build --target strata -j "${STRATA_BUILD_JOBS:-$jobs}" > logs/build.log 2>&1
+    -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_INKLING=OFF > logs/configure.log 2>&1 ||
+    ! cmake --build build --target strata -j "${STRATA_BUILD_JOBS:-$jobs}" > logs/build.log 2>&1; then
+    printf 'Ошибка сборки Strata. Подробности в logs/configure.log и logs/build.log.\n' > setup.failed
+    exit 1
+  fi
   install -m 755 build/strata bin/strata
   mkdir -p bin/lib
   cuda_libs="$(dirname "$(dirname "$(readlink -f "$nvcc_path")")")/targets/x86_64-linux/lib"
@@ -109,7 +124,7 @@ wait "$a"
 wait "$b"
 wait "$d"
 wait "$c"
-log 'Preparing weight and draft packs'
+log 'Preparing weight packs'
 python=python3
 for p in control/python/bin/python3 control/python/bin/python control/python/python3; do
   if [[ -x "$p" ]]; then python="$p"; break; fi
@@ -124,7 +139,9 @@ if [[ ! -f pack-q3-trunk40/dense.bin || ! -d pack-q3-trunk40/tokenizer ]]; then
 fi
 "$python" conversion/terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out expert-profile.bin
 verify expert-profile.bin 2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c
-"$python" conversion/terminal/tools/dflash2_pack.py dflash-trial/radixark/model.safetensors dflash-trial/radixark/config.json dflash-trial/df2-qwen4.pack
-verify dflash-trial/df2-qwen4.pack f168caf3e37613a2ac9c2e35fef6ff39ced9df0edd8aa6cdc226fc93a8e7420b
+if [[ "$drafting" == dflash2 ]]; then
+  "$python" conversion/terminal/tools/dflash2_pack.py dflash-trial/radixark/model.safetensors dflash-trial/radixark/config.json dflash-trial/df2-qwen4.pack
+  verify dflash-trial/df2-qwen4.pack f168caf3e37613a2ac9c2e35fef6ff39ced9df0edd8aa6cdc226fc93a8e7420b
+fi
 wait "$e"
 log 'Setup complete'

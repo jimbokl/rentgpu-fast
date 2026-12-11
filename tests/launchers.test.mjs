@@ -17,6 +17,9 @@ async function sandbox(t, name) {
   return {
     root,
     env: { ...process.env, PATH: `${join(root, "stub")}:${process.env.PATH}` },
+    async stub(command, body) {
+      await writeFile(join(root, "stub", command), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    },
     async script(file) {
       const path = join(root, basename(file));
       await writeFile(path, await readFile(shell(file)));
@@ -24,6 +27,84 @@ async function sandbox(t, name) {
     },
   };
 }
+
+async function setupSandbox(t, engine) {
+  const { root, env, script, stub } = await sandbox(t, engine);
+  const prepare = await script(`${engine}/prepare-cloud.sh`);
+  const setup = await script(`${engine}/setup-cloud.sh`);
+  await stub("flock", "exit 0");
+  await stub("timeout", 'shift\nexec "$@"');
+  await stub("sha256sum", "exit 0");
+  await stub("nvidia-smi", "printf '8.9\\n'");
+  await stub("curl", `set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output) output=$2; shift ;;
+    https:*) printf '%s\\n' "$1" >> downloads.log ;;
+  esac
+  shift
+done
+touch "$output"`);
+  await stub("apt-get", "exit 77");
+  return { root, env, prepare, setup, stub };
+}
+
+test("Seppia prepares shared weights with no draft and fetches the pinned draft only when enabled", async t => {
+  const { root, env, prepare, stub } = await setupSandbox(t, "cloud");
+  await writeFile(join(root, "shard-sizes.txt"), "10 20\n");
+  await stub("python3", 'printf "%s\\n" "$2" >> downloads.log\ntouch "$3"');
+  await stub("gzip", `printf '%s\\n' '#!/bin/sh' 'exit 0'`);
+  await stub("ldd", "exit 0");
+  execFileSync("bash", [prepare, "off"], { env });
+  assert.equal(await readFile(join(root, ".ready"), "utf8"), "off\n");
+  const offLog = await readFile(join(root, "downloads.log"), "utf8");
+  assert.equal((offLog.match(/\.gguf/g) ?? []).length, 2);
+  assert.doesNotMatch(offLog, /RadixArk/);
+  execFileSync("bash", [prepare, "dflash2"], { env });
+  assert.equal(await readFile(join(root, ".ready"), "utf8"), "dflash2\n");
+  const onLog = (await readFile(join(root, "downloads.log"), "utf8")).slice(offLog.length);
+  assert.doesNotMatch(onLog, /\.gguf/);
+  assert.match(onLog, /RadixArk.+\/resolve\/[a-f0-9]{40}\/model\.safetensors/);
+});
+
+test("Strata waits for source extraction and builds without downloading or converting a draft pack", async t => {
+  const { root, env, prepare, setup, stub } = await setupSandbox(t, "strata");
+  const cuda = join(root, "cuda-12.8");
+  await mkdir(join(cuda, "bin"), { recursive: true });
+  await writeFile(join(cuda, "bin", "nvcc"), "", { mode: 0o755 });
+  const script = await readFile(setup, "utf8");
+  await writeFile(setup, script.replaceAll("/usr/local/cuda-12.8", cuda));
+  for (const command of ["ninja", "g++", "git"]) await stub(command, "exit 0");
+  await stub("tar", `set -eu
+case "$4" in
+  source)
+    mkdir -p source/engine
+    touch source/engine/CMakeLists.txt
+    sleep 0.1
+    touch source/extraction-finished ;;
+  control)
+    touch control/strata.py ;;
+  *) exit 1 ;;
+esac`);
+  await stub("cmake", `set -eu
+test -f source/extraction-finished
+if [ "$1" = "--build" ]; then
+  printf '%s\\n' '#!/bin/sh' 'exit 0' > build/strata
+fi`);
+  await stub("python3", 'printf "%s\\n" "$1" >> conversions.log');
+  await stub("stat", "printf 18873957504");
+  await stub("nproc", "printf 2");
+  execFileSync("bash", [prepare, "off"], { env });
+  assert.equal(await readFile(join(root, ".ready"), "utf8"), "off\n");
+  assert.doesNotMatch(await readFile(join(root, "downloads.log"), "utf8"), /RadixArk/);
+  const converts = await readFile(join(root, "conversions.log"), "utf8");
+  assert.match(converts, /qwen4_split_gguf\.py/);
+  assert.doesNotMatch(converts, /dflash2_pack/);
+  await stub("cmake", "exit 12");
+  assert.throws(() => execFileSync("bash", [prepare, "dflash2"], { env }));
+  assert.match(await readFile(join(root, "setup.failed"), "utf8"), /Ошибка сборки Strata/);
+  assert.equal(await readFile(join(root, ".ready"), "utf8"), "off\n");
+});
 
 test("Seppia passes the selected context and no draft model when DFlash2 is off", async t => {
   const { root, env, script } = await sandbox(t, "seppia");
@@ -43,13 +124,13 @@ test("Seppia passes the selected context and no draft model when DFlash2 is off"
   assert.doesNotMatch(captured, /--drafter-path/);
 });
 
-test("Strata keeps the reference profile and starts with the selected context", async t => {
+test("Strata starts without a draft pack and records a crashed control process", async t => {
   const { root, env, script } = await sandbox(t, "strata");
-  for (const dir of ["bin", "control", "dflash-trial"]) await mkdir(join(root, dir));
+  for (const dir of ["bin", "control"]) await mkdir(join(root, dir));
   await writeFile(join(root, "stub", "curl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await writeFile(join(root, "stub", "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   await writeFile(join(root, "bin", "strata"), "", { mode: 0o755 });
-  await writeFile(join(root, "control", "strata.py"), "");
-  await writeFile(join(root, "dflash-trial", "df2-qwen4.pack"), "");
+  await writeFile(join(root, "control", "strata.py"), "raise SystemExit(12)\n");
   const reference = await readFile(shell("strata/profile.json"), "utf8");
   await writeFile(join(root, "profile.json"), reference);
   const path = await script("strata/start-cloud.sh");
@@ -58,6 +139,12 @@ test("Strata keeps the reference profile and starts with the selected context", 
   assert.equal(profile.args[profile.args.indexOf("--max-context") + 1], String(options.context));
   assert.equal(profile.drafting, "off");
   assert.equal(await readFile(join(root, "profile.json"), "utf8"), reference);
+  let failure = "";
+  for (let i = 0; i < 20 && !failure; i++) {
+    failure = await readFile(join(root, "serve.failed"), "utf8").catch(() => "");
+    if (!failure) await sleep(20);
+  }
+  assert.match(failure, /код 12/);
 });
 
 test("syncs the Pi model and dedicated Freehand defaults", async t => {

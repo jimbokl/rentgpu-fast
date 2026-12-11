@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd -- "$(dirname -- "$0")"
-mkdir -p model/UD-Q3_K_XL draft logs bin
+drafting=${1:-dflash2}
+case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
+mkdir -p model/UD-Q3_K_XL logs bin
 
 model="https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/d1875049ba9425a0ba3f5bedda092bf4e8c743a1/UD-Q3_K_XL"
-draft="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main"
+draft="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
 name=Qwen4-35B-A3B-abliterated-UD-Q3_K_XL
 
 verify() { printf '%s  %s\n' "$2" "$1" | sha256sum --status -c -; }
@@ -57,8 +59,11 @@ trap 'kill "$runtime_pid" 2>/dev/null || true' EXIT
 read -r shard1 shard2 < shard-sizes.txt
 fetch "$model/$name-00001-of-00002.gguf" "model/UD-Q3_K_XL/$name-00001-of-00002.gguf" bf31f8e2b48fc6776471413c2d23ce49f23de60d65439616440051ebdafd6d4e "$shard1"
 fetch "$model/$name-00002-of-00002.gguf" "model/UD-Q3_K_XL/$name-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 "$shard2"
-fetch "$draft/model.safetensors" draft/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
-fetch "$draft/config.json" draft/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+if [[ "$drafting" == dflash2 ]]; then
+    mkdir -p draft
+    fetch "$draft/model.safetensors" draft/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
+    fetch "$draft/config.json" draft/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+fi
 wait "$runtime_pid"
 trap - EXIT
 printf 'Seppia готова к загрузке модели.\n'

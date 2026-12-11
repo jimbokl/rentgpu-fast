@@ -3,14 +3,23 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 context=${1:-204800}
 drafting=${2:-dflash2}
+retry=${3:-}
 case "$context" in 32768|65536|131072|204800) ;; *) exit 2 ;; esac
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
+case "$retry" in ""|retry) ;; *) exit 2 ;; esac
 mkdir -p logs state cache/wide64-200k-spill
 if curl -fsS --max-time 2 http://127.0.0.1:8098/health >/dev/null; then
   curl -fsS http://127.0.0.1:8098/health
   exit 0
 fi
-test -x bin/strata && test -f control/strata.py && test -f dflash-trial/df2-qwen4.pack || { echo "Saved /workspace is missing a component of Strata" >&2; exit 1; }
+test -x bin/strata && test -f control/strata.py || { echo "Saved /workspace is missing a component of Strata" >&2; exit 1; }
+if [[ "$drafting" == dflash2 ]]; then test -f dflash-trial/df2-qwen4.pack || exit 1; fi
+exec 9>state/serve.lock
+flock -n 9 || exit 0
+if [[ -f serve.failed ]]; then
+  if [[ "$retry" != retry ]]; then cat serve.failed >&2; exit 1; fi
+  rm -f -- serve.failed
+fi
 export STRATA_HOME="$PWD/state"
 export LD_LIBRARY_PATH="$PWD/bin/lib:/usr/local/cuda-12.8/lib64:${LD_LIBRARY_PATH:-}"
 python=python3
@@ -34,5 +43,10 @@ args[args.index("--max-context") + 1] = sys.argv[1]
 profile["drafting"] = sys.argv[2]
 Path("state/active-profile.json").write_text(json.dumps(profile))
 PY
-nohup "$python" control/strata.py serve --profile "$PWD/state/active-profile.json" --offline >> logs/control.log 2>&1 < /dev/null &
+nohup bash -c '
+  code=0
+  "$@" || code=$?
+  printf "Strata остановилась (код %d). Подробности в logs/control.log.\n" "$code" > serve.failed
+  exit "$code"
+' strata-launch "$python" control/strata.py serve --profile "$PWD/state/active-profile.json" --offline >> logs/control.log 2>&1 < /dev/null &
 echo "$!" > state/cloud-control.pid

@@ -58,7 +58,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     try {
       if (action === "preflight") {
         setPreflight(null);
-        setPreflight(await rpc.call("preflight", { rebuild: true, engine }));
+        setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: draft?.dflash ?? status?.generation.dflash }));
         return;
       }
       if (action === "start" || action === "configure") setPreflight(null);
@@ -151,7 +151,10 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
             <input className={control} type="number" min="0" max="2" step="any" value={options.temperature ?? ""} placeholder="Авто" disabled={Boolean(busy)} onChange={event => setDraft({ ...options, temperature: event.target.value === "" ? null : Number(event.target.value) })} />
           </label>
           <label>DFlash2
-            <select className={control} value={options.dflash ? "on" : "off"} disabled={Boolean(busy)} onChange={event => setDraft({ ...options, dflash: event.target.value === "on" })}>
+            <select className={control} value={options.dflash ? "on" : "off"} disabled={Boolean(busy)} onChange={event => {
+              setDraft({ ...options, dflash: event.target.value === "on" });
+              setPreflight(null);
+            }}>
               <option value="on">Включён</option>
               <option value="off">Выключен</option>
             </select>
@@ -159,7 +162,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </div>
         <div className="mt-3 flex gap-2">
           <button className={button} disabled={!draft || Boolean(busy)}>Сохранить параметры</button>
-          {draft && <button className={button} type="button" disabled={Boolean(busy)} onClick={() => setDraft(null)}>Отменить правки</button>}
+          {draft && <button className={button} type="button" disabled={Boolean(busy)} onClick={() => { setDraft(null); setPreflight(null); }}>Отменить правки</button>}
         </div>
       </form>
     </details>}

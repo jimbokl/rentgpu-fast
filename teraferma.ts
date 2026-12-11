@@ -6,7 +6,8 @@ export const gpu = "rtx-4090";
 export const template = "pytorch";
 export const diskGb = 80;
 export const catalogCap = 70;
-export const initialDownloadGb = 31.5;
+export const weightsBytes = 30_881_001_760;
+export const draftBytes = 790_328_424;
 const plannedHours = 4;
 const api = "https://teraferma.io/api";
 
@@ -73,7 +74,7 @@ export function teraferma(token: string, signal: AbortSignal) {
     async list() {
       return z.object({ instances: z.array(instanceSchema) }).parse(await request("/instances")).instances;
     },
-    async compatibleOffers(disk = diskGb, minMbps = 0) {
+    async compatibleOffers(disk: number, minMbps: number, downloadGb: number) {
       const catalog = z.object({ offers: z.array(z.unknown()) }).parse(await request(`/offers?gpu=${gpu}&count=1`));
       const extraDisk = Math.max(0, disk - 60);
       const offers = catalog.offers.flatMap(raw => {
@@ -86,7 +87,7 @@ export function teraferma(token: string, signal: AbortSignal) {
         const diskHourlyRub = extraDisk * diskRate;
         const hourlyRub = offer.data.price + diskHourlyRub;
         if (hourlyRub > catalogCap) return [];
-        return [{ id, reliability, networkMbps: net_down, hourlyRub, diskHourlyRub, trafficRate, downloadRub: trafficRate * initialDownloadGb }];
+        return [{ id, reliability, networkMbps: net_down, hourlyRub, diskHourlyRub, trafficRate, downloadRub: trafficRate * downloadGb }];
       });
       const expectedCost = (offer: (typeof offers)[number]) => offer.hourlyRub * plannedHours + offer.downloadRub;
       offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || b.networkMbps - a.networkMbps || a.hourlyRub - b.hourlyRub || b.reliability - a.reliability);

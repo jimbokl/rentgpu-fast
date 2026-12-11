@@ -6,7 +6,7 @@ const execFile = () => { throw new Error("Use the mock promises implementation")
 execFile[Symbol.for("nodejs.util.promisify.custom")] = async (command, args) => {
   state.commands.push([command, ...args]);
   const remote = args.at(-1);
-  return { stdout: remote.includes("setup.failed") ? "ready" : remote.startsWith("nvidia-smi") ? "190, 12345, 24564, 87, 54\n" : "", stderr: "" };
+  return { stdout: remote.includes("setup.failed") ? state.setupStage : remote.startsWith("nvidia-smi") ? "190, 12345, 24564, 87, 54\n" : "", stderr: "" };
 };
 mock.module("node:child_process", { namedExports: { execFile, spawn: () => ({ on() {}, unref() {}, kill() {} }) } });
 mock.module("node:fs/promises", { namedExports: { access: async () => {} } });
@@ -33,7 +33,7 @@ const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, 
 async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
-    offers: [{ ...offer }], balance: 100, accountStatus: 200, requests: [] };
+    offers: [{ ...offer }], balance: 100, accountStatus: 200, requests: [], setupStage: "ready" };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -95,8 +95,9 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   state.balance = 62;
   state.offers.push({ ...offer, id: 72, price: 10, traffic_rub: null }, { ...offer, id: 73, price: 10, disk_rub: null });
   const estimate = await actions.preflight(null);
+  const downloadGb = 31.671330184;
   assert.deepEqual(estimate.offer, { id: 71, hourlyRub: 47, diskHourlyRub: 10, networkMbps: 1500,
-    trafficRate: 0.5, downloadGb: 31.5, downloadRub: 15.75, firstHourRub: 62.75, checkedAt: state.now });
+    trafficRate: 0.5, downloadGb, downloadRub: downloadGb * 0.5, firstHourRub: 47 + downloadGb * 0.5, checkedAt: state.now });
   assert.match(estimate.problem, /63 ₽/);
   assert.deepEqual(state.requests, [["GET", "/api/instances"], ["GET", "/api/offers"], ["GET", "/api/account"]]);
   assert.equal(state.commands.length, 0);
@@ -115,6 +116,28 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   await actions.start(null);
   assert.equal(state.startCount, 1);
   assert.equal(memory.get("managed-rental").offerId, updated.offer.id);
+});
+
+test("uses the draft-free transfer estimate for a cold start and stops after a launch failure", async t => {
+  const { actions, tick } = await fixture(t);
+  state.balance = 62.6;
+  assert.match((await actions.preflight(null)).problem, /63 ₽/);
+  const preview = await actions.preflight({ rebuild: true, dflash: false });
+  assert.equal(preview.offer.downloadGb, 30.88100176);
+  assert.equal(preview.problem, null);
+  await actions.generation(options);
+  assert.equal((await actions.preflight(null)).offer.downloadGb, preview.offer.downloadGb);
+  state.setupStage = "missing";
+  await actions.start(null);
+  await tick();
+  assert.equal(state.startCount, 1);
+  assert.ok(state.commands.some(call => call.at(-1).includes("nohup bash prepare-cloud.sh off ")));
+  state.setupStage = "serve-failed";
+  await tick(20_001);
+  await tick();
+  assert.equal(actions.status().phase, "stopping");
+  assert.match(actions.status().message, /Движок Qwen завершился с ошибкой/);
+  assert.deepEqual(state.releases, [{ id: 33, save: false }]);
 });
 
 test("refreshes the account balance while the server is off and keeps the last amount after a transient failure", async t => {
@@ -188,11 +211,13 @@ test("recovers after unhealthy engine and stops only after idle time with no act
   await tick();
   assert.equal(actions.status().phase, "ready");
   state.healthContext = 65536;
+  state.setupStage = "serve-failed";
   await tick();
   await tick();
-  await tick();
+  await tick(20_001);
   assert.equal(actions.status().phase, "reconnecting");
   assert.equal(state.accepting, false);
+  assert.ok(state.commands.some(call => call.at(-1) === "bash /workspace/qwen4-strata/start-cloud.sh 204800 dflash2 retry"));
   state.healthContext = 204800;
   state.active = 1;
   await tick(600_001);

@@ -13,6 +13,7 @@ case "$drafting" in
     *) exit 2 ;;
 esac
 test -f .ready
+if [[ "$drafting" == dflash2 ]]; then test -f draft/model.safetensors && test -f draft/config.json || exit 1; fi
 mkdir -p logs
 if [[ -e serve.failed ]]; then cat serve.failed >&2; exit 1; fi
 

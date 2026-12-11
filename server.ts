@@ -8,7 +8,7 @@ import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { defaultGeneration, generationSchema, type Generation } from "./generation.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
-import { catalogCap, dashboard, diskGb, gpu, initialDownloadGb, teraferma, template, tokenSettings, TerafermaError, type Instance } from "./teraferma.ts";
+import { catalogCap, dashboard, diskGb, draftBytes, gpu, teraferma, template, tokenSettings, weightsBytes, TerafermaError, type Instance } from "./teraferma.ts";
 
 const run = promisify(execFile);
 const host = "root@teraferma.io";
@@ -30,23 +30,24 @@ const healthTimeout = 5000;
 const healthFailuresBeforeRecovery = 3;
 const setupLimit = 40 * 60_000;
 const defaultMinMbps = 1000;
-const weightsBytes = 30_881_001_760;
 const gigabytes = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const pendingWait = 90_000;
 const stopRetryDelay = 30_000;
 const balanceInterval = 30_000;
 const meterKey = "rental-meter";
 const optionsKey = "generation-options";
-const inspectSetup = (remoteDir: string) => `mkdir -p ${remoteDir}/logs
+type Drafting = "dflash2" | "off";
+const inspectSetup = (remoteDir: string, drafting: Drafting) => `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
-if test -f setup.failed || test -f serve.failed; then printf failed
-elif test -f .ready; then printf ready
+if test -f serve.failed; then printf serve-failed
+elif test -f setup.failed; then printf failed
+elif test -f .ready${drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
 elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     printf 'preparing '
     find model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '%b\\n' 2>/dev/null | awk '{sum += $1 * 512} END {printf "%.0f", sum}'
 else printf missing; fi`;
-const beginSetup = (remoteDir: string) => `cd ${remoteDir}
-nohup bash prepare-cloud.sh >> logs/setup.log 2>&1 </dev/null &
+const beginSetup = (remoteDir: string, drafting: Drafting) => `cd ${remoteDir}
+nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const rentalSchema = z.object({
@@ -58,6 +59,7 @@ const rentalSchema = z.object({
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
+const preflightOptions = rebuildSchema.extend({ dflash: z.boolean().optional() });
 const preflightSchema = z.object({
   offer: z.object({
     id: z.number(), hourlyRub: z.number(), diskHourlyRub: z.number(), networkMbps: z.number(),
@@ -88,7 +90,7 @@ export const rpcContract = defineRpcContract({
   refresh_balance: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
-  preflight: { input: z.null().or(rebuildSchema), output: preflightSchema },
+  preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
   attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
   auto_stop: { input: z.boolean(), output: statusSchema },
@@ -311,7 +313,8 @@ export default async function plugin(bb: BbPluginApi) {
     const engine = rental?.engine ?? "strata";
     const config = engineFiles[engine];
     const model = rental?.generation ?? defaultGeneration;
-    const launchArgs = `${engine === "seppia" ? "8098 " : ""}${model.context} ${model.dflash ? "dflash2" : "off"}`;
+    const drafting = model.dflash ? "dflash2" : "off";
+    const launchArgs = `${engine === "seppia" ? "8098 " : ""}${model.context} ${drafting}`;
     connection = controller;
     const signal = AbortSignal.any([controller.signal, abort.signal]);
     connecting = (async () => {
@@ -324,22 +327,25 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (signal.aborted) return;
       try {
+        let retryStrata = false;
         if (rebuild) {
           const remote = (command: string) => run("/usr/bin/ssh", [...args, host, command], { timeout: 12000, signal });
-          const { stdout } = await remote(inspectSetup(config.remote));
+          const { stdout } = await remote(inspectSetup(config.remote, drafting));
           const [stage, received] = (stdout.trim().split("\n").at(-1) ?? "").split(" ");
+          retryStrata = stage === "serve-failed" && engine === "strata" && rental?.verified === true;
           if (stage === "missing") {
             const scpArgs = args.map(arg => arg === "-p" ? "-P" : arg);
             const setupFiles = config.files.map(file => `${config.local}/${file}`);
             await run("/usr/bin/scp", [...scpArgs, ...setupFiles, `${host}:${config.remote}/`], { timeout: 120000, signal });
-            await remote(beginSetup(config.remote));
+            await remote(beginSetup(config.remote, drafting));
           }
-          if (stage !== "ready") {
+          if (stage !== "ready" && !retryStrata) {
             if (!signal.aborted) {
               const bytes = Math.min(Number(received) || 0, weightsBytes);
               download = stage === "preparing" ? bytes / weightsBytes : null;
               if (stage === "failed") setupFailure = "Qwen завершила подготовку с ошибкой. Аренда останавливается.";
-              else if (bytes >= weightsBytes) setupMessage = "Веса загружены. Проверяем контрольные суммы.";
+              else if (stage === "serve-failed") setupFailure = "Движок Qwen завершился с ошибкой. Аренда останавливается.";
+              else if (bytes >= weightsBytes) setupMessage = "Основные веса скачаны. Движок завершает подготовку.";
               else if (bytes > 0) setupMessage = `Основные веса: ${gigabytes.format(bytes / 1e9)} из ${gigabytes.format(weightsBytes / 1e9)} ГБ.`;
               else setupMessage = "Тераферма загружает модель из исходных файлов.";
             }
@@ -348,7 +354,7 @@ export default async function plugin(bb: BbPluginApi) {
           setupMessage = null;
           download = null;
         }
-        await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh ${launchArgs}`], { timeout: 16000, signal });
+        await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh ${launchArgs}${retryStrata ? " retry" : ""}`], { timeout: 16000, signal });
         if (openTunnel) {
           await run("/usr/bin/ssh", [...args, "-M", "-S", socket, "-fNT", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${tunnelPort}:127.0.0.1:8098`, host], { timeout: 15000, signal });
           tunnelPortNumber = port;
@@ -560,7 +566,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
   settings.onChange(value => { setToken(value.apiToken); void refreshBalance(); poll(); });
 
-  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number) {
+  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, dflash: boolean, excludedOffer?: number) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой Терафермы.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
@@ -569,7 +575,8 @@ export default async function plugin(bb: BbPluginApi) {
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
     const client = api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps), readAccount()]);
+    const downloadGb = (weightsBytes + (dflash ? draftBytes : 0)) / 1e9;
+    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps, downloadGb), readAccount()]);
     if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
     if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
     const offers = catalog.filter(offer => offer.id !== excludedOffer);
@@ -583,14 +590,14 @@ export default async function plugin(bb: BbPluginApi) {
     const problem = affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${Math.ceil(firstHourRub)} ₽ на балансе.`;
     return { client, engine, minMbps, affordable, preview: {
       offer: { id: best.id, hourlyRub: best.hourlyRub, diskHourlyRub: best.diskHourlyRub, networkMbps: best.networkMbps,
-        trafficRate: best.trafficRate, downloadGb: initialDownloadGb, downloadRub: best.downloadRub, firstHourRub, checkedAt: Date.now() },
+        trafficRate: best.trafficRate, downloadGb, downloadRub: best.downloadRub, firstHourRub, checkedAt: Date.now() },
       problem,
     } };
   }
 
   async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation) {
     if (rental || legacyId) return readStatus();
-    const { client, engine, minMbps, affordable, preview } = await prepareStart(options, excludedOffer);
+    const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model.dflash, excludedOffer);
     if (preview.problem) throw new Error(preview.problem);
     await syncPi(model);
     proxy.setGeneration(model);
@@ -656,7 +663,7 @@ export default async function plugin(bb: BbPluginApi) {
       message = null;
     }),
     preflight: options => exclusive(async () => {
-      try { return (await prepareStart(options)).preview; }
+      try { return (await prepareStart(options, options?.dflash ?? generation.dflash)).preview; }
       catch (error) {
         if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
         return { offer: null, problem: describe(error) };
