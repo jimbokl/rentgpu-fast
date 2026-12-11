@@ -2,6 +2,7 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import threading
 import unittest
 
 from run import MODEL
+from same_host import process_group
 
 
 ROOT = Path(__file__).resolve().parent
@@ -162,6 +164,25 @@ class BenchmarksTest(unittest.TestCase):
             report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2.1")
             self.assertEqual(report.returncode, 1)
             self.assertIn("Замер ниже заданной цели 2.1×.", report.stdout)
+
+
+class SameHostTests(unittest.TestCase):
+    def test_teardown_releases_the_previous_models_socket(self):
+        body = (
+            "import socket, time\n"
+            "sock = socket.socket()\n"
+            "sock.bind(('127.0.0.1', 0))\n"
+            "sock.listen()\n"
+            "print(sock.getsockname()[1], flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        with process_group([sys.executable, "-c", body], ROOT, subprocess.PIPE) as model:
+            with model.stdout:
+                port = int(model.stdout.readline())
+            with socket.create_connection(("127.0.0.1", port), timeout=1) as peer:
+                self.assertEqual(peer.getpeername()[1], port)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1)
 
 
 if __name__ == "__main__":

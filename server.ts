@@ -23,8 +23,8 @@ const opencodeDir = `${assets}/rentgpu-fast/opencode`;
 const modelId = "qwen4-35b-a3b-abliterated-q3-strata-1m";
 const engineSchema = z.enum(["seppia", "strata"]);
 const engineFiles = {
-  strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json"] },
-  seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "runtime.sha256"] },
+  strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json", "shared-weights.sh"] },
+  seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "runtime.sha256", "shared-weights.sh"] },
 } as const;
 const socket = `${homedir()}/.ssh/tera-qwen-agent.sock`;
 const oldSocket = `${homedir()}/.ssh/tera-qwen-control.sock`;
@@ -50,7 +50,7 @@ elif test -f setup.failed; then printf failed
 elif test -f .ready${drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
 elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     printf 'preparing '
-    find model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '%b\\n' 2>/dev/null | awk '{sum += $1 * 512} END {printf "%.0f", sum}'
+    find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '%b\\n' 2>/dev/null | awk '{sum += $1 * 512} END {printf "%.0f", sum}'
 else printf missing; fi`;
 const beginSetup = (remoteDir: string, drafting: Drafting) => `cd ${remoteDir}
 nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &

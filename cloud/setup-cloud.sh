@@ -4,10 +4,8 @@ cd -- "$(dirname -- "$0")"
 drafting=${1:-dflash2}
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 mkdir -p model/UD-Q3_K_XL logs bin
-
-model="https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/d1875049ba9425a0ba3f5bedda092bf4e8c743a1/UD-Q3_K_XL"
-draft="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
-name=Qwen4-35B-A3B-abliterated-UD-Q3_K_XL
+weight_downloader=seppia
+source ./shared-weights.sh
 
 verify() { printf '%s  %s\n' "$2" "$1" | sha256sum --status -c -; }
 fetch() {
@@ -15,14 +13,14 @@ fetch() {
     if [[ -f "$file" ]] && verify "$file" "$hash"; then return; fi
     local part="$file.part"
     if [[ -n "$bytes" ]]; then
-        timeout 19m python3 ./range-download.py "$url" "$part" "$bytes"
+        timeout 19m python3 ./range-download.py "$url" "$part" "$bytes" || return
     else
         curl --fail --silent --show-error --location --retry 4 --retry-delay 2 \
             --connect-timeout 12 --speed-limit 32768 --speed-time 45 --max-time 150 \
-            --output "$part" "$url"
+            --output "$part" "$url" || return
     fi
-    verify "$part" "$hash" || { printf 'Ошибка SHA-256: %s\n' "$file" >&2; return 1; }
-    mv -f -- "$part" "$file"
+    verify "$part" "$hash" || { printf 'Ошибка SHA-256: %s\n' "$file" >&2; unlink -- "$part"; return 1; }
+    mv -f -- "$part" "$file" || return
     printf 'Проверен %s\n' "$file"
 }
 
@@ -57,12 +55,10 @@ arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
 runtime & runtime_pid=$!
 trap 'kill "$runtime_pid" 2>/dev/null || true' EXIT
 read -r shard1 shard2 < shard-sizes.txt
-fetch "$model/$name-00001-of-00002.gguf" "model/UD-Q3_K_XL/$name-00001-of-00002.gguf" bf31f8e2b48fc6776471413c2d23ce49f23de60d65439616440051ebdafd6d4e "$shard1"
-fetch "$model/$name-00002-of-00002.gguf" "model/UD-Q3_K_XL/$name-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 "$shard2"
+fetch_model_shard 1 model/UD-Q3_K_XL "$shard1"
+fetch_model_shard 2 model/UD-Q3_K_XL "$shard2"
 if [[ "$drafting" == dflash2 ]]; then
-    mkdir -p draft
-    fetch "$draft/model.safetensors" draft/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
-    fetch "$draft/config.json" draft/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+    fetch_draft_weights draft
 fi
 wait "$runtime_pid"
 trap - EXIT

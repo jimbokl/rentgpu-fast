@@ -38,7 +38,18 @@ from pathlib import Path
 import sys
 
 profile = json.loads(Path("profile.json").read_text())
-args = profile["args"]
+template_root = "/workspace/qwen4-strata/"
+local_root = str(Path.cwd().resolve()) + "/"
+
+def local_path(value):
+    return local_root + value[len(template_root):] if value.startswith(template_root) else value
+
+for key in ("exe", "tokenizer", "log"):
+    if key in profile:
+        profile[key] = local_path(profile[key])
+if profile.get("dflash2", {}).get("pack"):
+    profile["dflash2"]["pack"] = local_path(profile["dflash2"]["pack"])
+args = profile["args"] = [local_path(value) for value in profile["args"]]
 args[args.index("--max-context") + 1] = sys.argv[1]
 if sys.argv[1] == "1048576":
     args[args.index("--kv-resident") + 1] = "65536"

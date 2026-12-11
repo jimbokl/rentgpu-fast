@@ -6,11 +6,9 @@ drafting=${1:-dflash2}
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 revision=6ce175a499e5a9d93d01f63e033b38f717b15391
 control_tag=v0.2.28
-model_revision=d1875049ba9425a0ba3f5bedda092bf4e8c743a1
-model_root="https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/$model_revision/UD-Q3_K_XL"
-draft_root="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+weight_downloader=strata
+source ./shared-weights.sh
 model_dir=model/UD-Q3_K_XL
-shard=Qwen4-35B-A3B-abliterated-UD-Q3_K_XL
 trunk=qwen4-abliterated-q3-trunk40.gguf
 mkdir -p "$model_dir" build bin cache/wide64-200k-spill control logs state
 log(){ printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
@@ -28,22 +26,20 @@ fetch(){
   if [[ -f "$file" ]] && verify "$file" "$hash"; then return; fi
   local temp="$file.part"
   log "Downloading $file"
-  curl -fsSL --retry 4 --retry-delay 2 --connect-timeout 15 --speed-limit 32768 --speed-time 45 -C - -o "$temp" "$url"
-  verify "$temp" "$hash" || { log "SHA-256 mismatch: $temp"; return 1; }
-  mv "$temp" "$file"
+  curl -fsSL --retry 4 --retry-delay 2 --connect-timeout 15 --speed-limit 32768 --speed-time 45 -C - -o "$temp" "$url" || return
+  verify "$temp" "$hash" || { log "SHA-256 mismatch: $temp"; unlink -- "$temp"; return 1; }
+  mv "$temp" "$file" || return
   log "Verified $file"
 }
 (
-  fetch "$model_root/$shard-00001-of-00002.gguf" "$model_dir/$shard-00001-of-00002.gguf" bf31f8e2b48fc6776471413c2d23ce49f23de60d65439616440051ebdafd6d4e
+  fetch_model_shard 1 "$model_dir"
 )& a=$!
 (
-  fetch "$model_root/$shard-00002-of-00002.gguf" "$model_dir/$shard-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+  fetch_model_shard 2 "$model_dir"
 )& b=$!
 (
   if [[ "$drafting" == dflash2 ]]; then
-    mkdir -p dflash-trial/radixark
-    fetch "$draft_root/model.safetensors" dflash-trial/radixark/model.safetensors 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d
-    fetch "$draft_root/config.json" dflash-trial/radixark/config.json 62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f
+    fetch_draft_weights dflash-trial/radixark
   fi
 )& d=$!
 (
@@ -138,7 +134,7 @@ for p in control/python/bin/python3 control/python/bin/python control/python/pyt
 done
 "$python" -c 'import numpy,regex,jinja2,yaml,psutil,requests,PIL' || "$python" -m pip install numpy regex jinja2 pyyaml psutil requests pillow
 if [[ ! -f "$trunk" ]] || [[ "$(stat -c %s "$trunk")" != 18873957504 ]]; then
-  "$python" conversion/terminal/tools/qwen4_split_gguf.py --gguf "$model_dir/$shard-00001-of-00002.gguf" --out "$trunk"
+  "$python" conversion/terminal/tools/qwen4_split_gguf.py --gguf "$model_dir/$model_shard_prefix-00001-of-00002.gguf" --out "$trunk"
 fi
 [[ "$(stat -c %s "$trunk")" == 18873957504 ]]
 if [[ ! -f pack-q3-trunk40/dense.bin || ! -d pack-q3-trunk40/tokenizer ]]; then

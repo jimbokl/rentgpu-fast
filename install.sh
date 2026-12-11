@@ -20,6 +20,9 @@ done
 for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh profile.json; do
     install -m 644 "strata/$file" "$state/strata/$file"
 done
+for engine in cloud strata; do
+    install -m 644 shared-weights.sh "$state/$engine/shared-weights.sh"
+done
 
 key="$HOME/.ssh/teraferma_qwen4_ed25519"
 if [[ ! -s "$key" ]]; then

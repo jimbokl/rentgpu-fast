@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const shell = file => new URL(`../${file}`, import.meta.url);
 const options = { context: 65536, maxTokens: 4096 };
@@ -28,10 +30,12 @@ async function sandbox(t, name) {
   };
 }
 
-async function setupSandbox(t, engine) {
+async function setupSandbox(t, engine, weightsDir) {
   const { root, env, script, stub } = await sandbox(t, engine);
+  env.RENTGPU_WEIGHTS_DIR = weightsDir ?? join(root, "shared");
   const prepare = await script(`${engine}/prepare-cloud.sh`);
   const setup = await script(`${engine}/setup-cloud.sh`);
+  await script("shared-weights.sh");
   await stub("flock", "exit 0");
   await stub("timeout", 'shift\nexec "$@"');
   await stub("sha256sum", "exit 0");
@@ -100,10 +104,59 @@ fi`);
   const converts = await readFile(join(root, "conversions.log"), "utf8");
   assert.match(converts, /qwen4_split_gguf\.py/);
   assert.doesNotMatch(converts, /dflash2_pack/);
+
+  const seppia = await setupSandbox(t, "cloud", env.RENTGPU_WEIGHTS_DIR);
+  await writeFile(join(seppia.root, "shard-sizes.txt"), "10 20\n");
+  await seppia.stub("python3", 'printf "%s\\n" "$2" >> downloads.log\ntouch "$3"');
+  await seppia.stub("gzip", `printf '%s\\n' '#!/bin/sh' 'exit 0'`);
+  await seppia.stub("ldd", "exit 0");
+  execFileSync("bash", [seppia.prepare, "off"], { env: seppia.env });
+  assert.doesNotMatch(await readFile(join(seppia.root, "downloads.log"), "utf8"), /\.gguf/);
+  for (const suffix of ["00001", "00002"]) {
+    const file = `model/UD-Q3_K_XL/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-${suffix}-of-00002.gguf`;
+    const [strataFile, seppiaFile] = await Promise.all([stat(join(root, file)), stat(join(seppia.root, file))]);
+    assert.equal(strataFile.ino, seppiaFile.ino);
+    assert.equal(strataFile.dev, seppiaFile.dev);
+  }
+
   await stub("cmake", "exit 12");
   assert.throws(() => execFileSync("bash", [prepare, "dflash2"], { env }));
   assert.match(await readFile(join(root, "setup.failed"), "utf8"), /Ошибка сборки Strata/);
   assert.equal(await readFile(join(root, ".ready"), "utf8"), "off\n");
+});
+
+test("publishes only validated weights and retries a corrupted shared file", async t => {
+  const { root, env, script, stub } = await sandbox(t, "weights-checksum");
+  const helper = await script("shared-weights.sh");
+  await stub("flock", `exec python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)' "$1"`);
+  const hash = createHash("sha256").update("verified fixture").digest("hex");
+  const cache = join(root, "shared");
+  const weight = join(cache, hash, "model.gguf");
+  const code = `set -Eeuo pipefail
+source "$1"
+weight_downloader=seppia
+verify() { printf '%s  %s\\n' "$2" "$1" | shasum -a 256 -c --status; }
+fetch() {
+  printf '%s\\n' attempted >> requests.log
+  sleep 0.1
+  printf '%s' "$WEIGHT_FIXTURE" > "$2.part"
+  verify "$2.part" "$3" && mv -- "$2.part" "$2"
+}
+fetch_weight https://example.invalid/model "$2" "$3"
+`;
+  const run = (target, payload) => promisify(execFile)("bash", ["-c", code, "test-weights", helper, target, hash],
+    { cwd: root, env: { ...env, RENTGPU_WEIGHTS_DIR: cache, WEIGHT_FIXTURE: payload } });
+  const first = "strata/model.gguf";
+  const second = "seppia/model.gguf";
+  await assert.rejects(run(first, "bad fixture"));
+  await assert.rejects(stat(weight), { code: "ENOENT" });
+  await assert.rejects(stat(join(root, first)), { code: "ENOENT" });
+  await run(first, "verified fixture");
+  await writeFile(weight, "corrupt shared file");
+  await Promise.all([run(first, "verified fixture"), run(second, "verified fixture")]);
+  assert.equal((await readFile(join(root, "requests.log"), "utf8")).trim().split("\n").length, 3);
+  assert.equal(await readFile(weight, "utf8"), "verified fixture");
+  assert.equal(await readFile(join(root, second), "utf8"), "verified fixture");
 });
 
 test("Seppia passes the selected context and no draft model when DFlash2 is off", async t => {
@@ -138,6 +191,8 @@ test("Strata streams KV at 1M, starts without a draft pack and records a crashed
   const profile = JSON.parse(await readFile(join(root, "state", "active-profile.json"), "utf8"));
   assert.equal(profile.args[profile.args.indexOf("--max-context") + 1], "1048576");
   assert.equal(profile.args[profile.args.indexOf("--kv-resident") + 1], "65536");
+  assert.equal(profile.exe, join(await realpath(root), "bin", "strata"));
+  assert.match(profile.args[profile.args.indexOf("--pack") + 1], /rentgpu-strata-.+\/pack-q3-trunk40$/);
   assert.equal(profile.drafting, "off");
   assert.equal(await readFile(join(root, "profile.json"), "utf8"), reference);
   let failure = "";
