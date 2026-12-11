@@ -1,6 +1,6 @@
 import { createServer, request } from "node:http";
 import { pipeline } from "node:stream";
-import { applyGeneration, defaultGeneration, type Generation } from "./generation.ts";
+import { applyGeneration, defaultGeneration, seppiaDflashProfile, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
 
 export const modelPort = 18098;
@@ -8,11 +8,13 @@ export const tunnelPort = 18198;
 const inferencePath = /^\/(?:v1\/)?(?:chat\/completions|completions|responses|embeddings|completion)\/?$/;
 const chatPath = /^\/(?:v1\/)?chat\/completions\/?$/;
 const maxChatBytes = 32 * 1024 * 1024;
+const seppiaPrefix = `/${seppiaDflashProfile}`;
 
 export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
   const active = new Set<object>();
   let lastActivity: number | null = null;
   let accepting = false;
+  let activeProfile: EngineProfile = "strata";
   let generation = defaultGeneration;
   let totals: Inference = emptyInference;
   let epoch = 0;
@@ -23,7 +25,14 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       outgoing.end(JSON.stringify({ error: { message: unavailable } }));
       return;
     }
-    const path = incoming.url ?? "/";
+    const url = incoming.url ?? "/";
+    const seppia = url.startsWith(`${seppiaPrefix}/`);
+    if (seppia && activeProfile !== seppiaDflashProfile) {
+      outgoing.writeHead(409, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({ error: { message: "Запустите профиль Seppia · DFlash2 · 200K в RentGPU Fast." } }));
+      return;
+    }
+    const path = seppia ? url.slice(seppiaPrefix.length) : url;
     const route = path.split("?")[0];
     const inference = incoming.method === "POST" && inferencePath.test(route);
     const headers = { ...incoming.headers, host: `127.0.0.1:${upstreamPort}` };
@@ -114,7 +123,7 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       return typeof address === "object" && address ? address.port : localPort;
     },
     close() { server.close(); server.closeAllConnections(); },
-    allow(value: boolean) { accepting = value; },
+    allow(value: boolean, profile: EngineProfile = "strata") { accepting = value; activeProfile = profile; },
     setUnavailable(message: string) { unavailable = message; },
     arm() { if (lastActivity === null) lastActivity = Date.now(); },
     reset() { lastActivity = null; },

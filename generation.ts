@@ -1,6 +1,14 @@
 import { z } from "zod";
 
 export const longStrataContext = 1048576;
+export const seppiaDflashProfile = "seppia-dflash2";
+export const engineSchema = z.enum(["strata", "seppia", seppiaDflashProfile]);
+export type EngineProfile = z.infer<typeof engineSchema>;
+export const engineLabels: Record<EngineProfile, string> = {
+  strata: "Strata · Wide‑64",
+  seppia: "Seppia · эксперимент",
+  [seppiaDflashProfile]: "Seppia · DFlash2 · 200K",
+};
 export const contextWindows = [32768, 65536, 131072, 204800, longStrataContext] as const;
 export const generationSchema = z.object({
   context: z.literal(contextWindows),
@@ -11,12 +19,19 @@ export const generationSchema = z.object({
 export type Generation = z.infer<typeof generationSchema>;
 export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
 
-export function supportsContext(engine: "strata" | "seppia", context: Generation["context"]) {
+export function supportsContext(engine: EngineProfile, context: Generation["context"]) {
+  if (engine === seppiaDflashProfile) return context === defaultGeneration.context;
   return engine === "strata" || context !== longStrataContext;
 }
 
 export function withContext(options: Generation, context: Generation["context"]): Generation {
   return { ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput };
+}
+
+export function profileGeneration(engine: EngineProfile, options: Generation): Generation {
+  return engine === seppiaDflashProfile
+    ? { ...withContext(options, defaultGeneration.context), dflash: true }
+    : options;
 }
 
 export function applyGeneration(body: unknown, options: Generation) {

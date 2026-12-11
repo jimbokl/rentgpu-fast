@@ -71,6 +71,18 @@ test("Seppia prepares shared weights with no draft and fetches the pinned draft 
   assert.match(onLog, /RadixArk.+\/resolve\/[a-f0-9]{40}\/model\.safetensors/);
 });
 
+test("the fixed Seppia profile downloads and verifies its own runtime", async t => {
+  const { root, env, prepare, stub } = await setupSandbox(t, "cloud");
+  await writeFile(join(root, "shard-sizes.txt"), "10 20\n");
+  await stub("python3", 'touch "$3"');
+  await stub("gzip", `printf '%s\\n' '#!/bin/sh' 'exit 0'`);
+  await stub("sha256sum", 'case "$3" in runtime*.sha256) printf "%s\\n" "$3" >> manifests.log ;; esac');
+  await stub("ldd", "exit 0");
+  execFileSync("bash", [prepare, "dflash2", "context"], { env });
+  assert.match(await readFile(join(root, "downloads.log"), "utf8"), /seppia-context-cuda128-v1\/seppia-sm89-linux-x86_64\.gz/);
+  assert.equal(await readFile(join(root, "manifests.log"), "utf8"), "runtime-context.sha256\n");
+});
+
 test("Strata waits for source extraction and builds without downloading or converting a draft pack", async t => {
   const { root, env, prepare, setup, stub } = await setupSandbox(t, "strata");
   const cuda = join(root, "cuda-12.8");
@@ -230,4 +242,10 @@ test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t 
   assert.equal(opencode.model, `rentgpu/${model}`);
   assert.equal(opencode.provider.rentgpu.options.baseURL, "http://127.0.0.1:18098/v1");
   assert.deepEqual(opencode.provider.rentgpu.models[model].limit, { context: 1048576, output: options.maxTokens });
+  const dedicated = JSON.parse(await readFile(piFile, "utf8")).providers["rentgpu-seppia-dflash2"];
+  assert.equal(dedicated.baseUrl, "http://127.0.0.1:18098/seppia-dflash2/v1");
+  assert.equal(dedicated.models[0].contextWindow, 204800);
+  assert.equal(dedicated.models[0].id, model);
+  run(["--profile", "seppia-dflash2", "--context", "204800", "--max-tokens", String(options.maxTokens)]);
+  assert.equal(JSON.parse(await readFile(piFile, "utf8")).providers["rentgpu-seppia-dflash2"].models[0].maxTokens, options.maxTokens);
 });

@@ -18,11 +18,14 @@ def write_config(path, value):
 parser = argparse.ArgumentParser()
 parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800, 1048576))
 parser.add_argument("--max-tokens", type=int)
+parser.add_argument("--profile", choices=("seppia-dflash2",))
 args = parser.parse_args()
 if (args.context is None) != (args.max_tokens is None):
     parser.error("--context and --max-tokens must be set together")
 if args.max_tokens is not None and not 128 <= args.max_tokens < min(args.context, 32769):
     parser.error("max tokens must be in [128, 32768] and smaller than context")
+if args.profile == "seppia-dflash2" and args.context != 204800:
+    parser.error("Seppia DFlash2 requires a context of 204800")
 
 agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi" / "agent"))
 agent_dir.mkdir(parents=True, exist_ok=True)
@@ -30,15 +33,21 @@ config_path = agent_dir / "models.json"
 config = json.loads(config_path.read_text()) if config_path.exists() else {}
 providers = config.setdefault("providers", {})
 model_id = "qwen4-35b-a3b-abliterated-q3-strata-1m"
+seppia_provider = "rentgpu-seppia-dflash2"
 changed = False
-if "teraferma-qwen4" not in providers:
-    providers["teraferma-qwen4"] = {
-        "baseUrl": "http://127.0.0.1:18098/v1",
+for provider_id, path, title in (
+    ("teraferma-qwen4", "/v1", "Qwen4 35B · RentGPU Fast"),
+    (seppia_provider, "/seppia-dflash2/v1", "Qwen4 35B · Seppia DFlash2 · 200K"),
+):
+    if provider_id in providers:
+        continue
+    providers[provider_id] = {
+        "baseUrl": f"http://127.0.0.1:18098{path}",
         "api": "openai-completions",
         "apiKey": "local",
         "models": [{
             "id": model_id,
-            "name": "Qwen4 35B · RentGPU Fast",
+            "name": title,
             "contextWindow": 204800,
             "maxTokens": 8192,
             "reasoning": False,
@@ -57,6 +66,11 @@ if args.context is not None:
             changed = True
         if model.get("contextWindow") != args.context or model.get("maxTokens") != args.max_tokens:
             model.update(contextWindow=args.context, maxTokens=args.max_tokens)
+            changed = True
+    if args.profile == "seppia-dflash2":
+        model = next((entry for entry in providers[seppia_provider].get("models", []) if entry.get("id") == model_id), None)
+        if model is not None and model.get("maxTokens") != args.max_tokens:
+            model["maxTokens"] = args.max_tokens
             changed = True
 
 if changed:

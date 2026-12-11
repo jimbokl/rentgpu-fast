@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { EngineProfile } from "./generation.ts";
 import { RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
 
 export const gpuModelSchema = z.enum(["rtx-3090", "rtx-4090", "rtx-5090"]);
@@ -9,7 +10,7 @@ export const gpuProfiles = {
   "rtx-4090": { label: "RTX 4090", vram: 24, hourlyCap: 70 },
   "rtx-5090": { label: "RTX 5090", vram: 32, hourlyCap: 110 },
 } as const;
-export function supportsGpu(engine: "strata" | "seppia", gpu: GpuModel) {
+export function supportsGpu(engine: EngineProfile, gpu: GpuModel) {
   return engine === "strata" || gpu === defaultGpu;
 }
 export const template = "pytorch";

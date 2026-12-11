@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { contextWindows, longStrataContext, supportsContext, withContext } from "./generation";
+import { contextWindows, engineLabels, engineSchema, longStrataContext, profileGeneration, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
@@ -114,24 +114,26 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const { rpc, status, setStatus } = useRentalStatus();
   const [now, setNow] = useState(Date.now);
   const [secret, setSecret] = useState("");
-  const [engine, setEngine] = useState<"seppia" | "strata">("strata");
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_engine" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
-  const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
+  const engine = status?.engine ?? status?.selectedEngine ?? "strata";
+  const fixedProfile = engine === seppiaDflashProfile;
+  const options = status && (draft && status.phase === "off"
+    ? profileGeneration(engine, withContext(draft, status.generation.context)) : status.generation);
   const plan = draftPlan ?? status?.plan;
   function clearQuotes() {
     setPreflight(null);
     setComparison(null);
   }
-  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel | RentalProviderId) {
+  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | EngineProfile | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
@@ -150,12 +152,18 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       if (action === "set_plan") return;
       if (action === "preflight") {
         clearQuotes();
-        setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: draft?.dflash ?? status?.generation.dflash }));
+        setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: options?.dflash }));
         return;
       }
       if (action === "compare_providers") {
         clearQuotes();
-        setComparison(await rpc.call("compare_providers", { dflash: draft?.dflash ?? status?.generation.dflash }));
+        setComparison(await rpc.call("compare_providers", { dflash: options?.dflash }));
+        return;
+      }
+      if (action === "set_engine") {
+        clearQuotes();
+        const selected = engineSchema.safeParse(value);
+        if (selected.success) setStatus(await rpc.call("set_engine", selected.data));
         return;
       }
       if (action === "set_context") {
@@ -240,10 +248,14 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           </option>)}
         </select>
       </label>
-      {status.phase === "off" && status.canUseStrata && <label className="min-w-0 flex-1 basis-36">Движок
-        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); clearQuotes(); }}>
-          <option value="strata">Strata · Wide‑64</option>
-          <option value="seppia">Seppia · эксперимент</option>
+      {status.phase === "off" && <label className="min-w-0 flex-1 basis-36">Профиль запуска
+        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => {
+          const selected = engineSchema.safeParse(event.target.value);
+          if (selected.success) void act("set_engine", selected.data);
+        }}>
+          {engineSchema.options.map(profile => <option key={profile} value={profile} disabled={profile === "strata" && !status.canUseStrata}>
+            {engineLabels[profile]}
+          </option>)}
         </select>
       </label>}
       <label className="min-w-0 flex-1 basis-36">Видеокарта
@@ -259,7 +271,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </select>
       </label>
       <label className="min-w-0 flex-1 basis-36">Контекстное окно
-        <select className={control} value={status.generation.context} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+        <select className={control} value={status.generation.context} disabled={status.phase !== "off" || fixedProfile || Boolean(busy)} onChange={event => {
           const context = contextWindows.find(limit => String(limit) === event.target.value);
           if (context !== undefined && context !== status.generation.context) void act("set_context", context);
         }}>
@@ -347,7 +359,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
             <input className={control} type="number" min="0" max="2" step="any" value={options.temperature ?? ""} placeholder="Авто" disabled={Boolean(busy)} onChange={event => setDraft({ ...options, temperature: event.target.value === "" ? null : Number(event.target.value) })} />
           </label>
           <label>DFlash2
-            <select className={control} value={options.dflash ? "on" : "off"} disabled={Boolean(busy)} onChange={event => {
+            <select className={control} value={options.dflash ? "on" : "off"} disabled={fixedProfile || Boolean(busy)} onChange={event => {
               setDraft({ ...options, dflash: event.target.value === "on" });
               clearQuotes();
             }}>
@@ -363,7 +375,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </form>
     </details>}
     {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
-      {status.engine === "seppia" ? "Seppia" : "Strata · Wide‑64"} · до {tokens.format(options.maxOutput)} токенов в ответе
+      {engineLabels[status.engine]} · до {tokens.format(options.maxOutput)} токенов в ответе
     </p>}
     {status?.download != null && !status.ready && status.phase !== "stopping" && <section className="mb-4" aria-label="Загрузка весов Qwen4">
       <div className="mb-1 flex justify-between gap-2 text-sm">

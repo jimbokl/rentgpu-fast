@@ -14,7 +14,7 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your rental account.
 2. Open **RentGPU Fast** in BB, select **Провайдер аренды**, and save the provider's API key.
-3. Use **Видеокарта** and **Контекстное окно** next to the engine picker. Strata offers RTX 3090, 4090 and 5090. Seppia uses RTX 4090. Both engines offer 32K, 64K, 128K and 200K. Strata also offers an experimental 1M option with KV streaming. In **Настройки модели**, choose the output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
+3. Use **Профиль запуска** to choose an engine. The **Seppia · DFlash2 · 200K** profile uses RTX 4090 and enables the draft model with a fixed 204,800-token window. In Pi, select **Qwen4 35B · Seppia DFlash2 · 200K**. Strata offers RTX 3090, 4090 and 5090, plus an experimental 1M option with KV streaming. Click **Проверить цену** to check the balance, local setup, and current price before renting.
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 

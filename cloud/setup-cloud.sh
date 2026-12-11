@@ -3,6 +3,11 @@ set -Eeuo pipefail
 cd -- "$(dirname -- "$0")"
 drafting=${1:-dflash2}
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
+case "${2:-legacy}" in
+    legacy) runtime_release=v0.1.0; runtime_manifest=runtime.sha256 ;;
+    context) runtime_release=seppia-context-cuda128-v1; runtime_manifest=runtime-context.sha256 ;;
+    *) exit 2 ;;
+esac
 mkdir -p model/UD-Q3_K_XL logs bin
 weight_downloader=seppia
 source ./shared-weights.sh
@@ -29,10 +34,10 @@ runtime() {
     if [[ ! -s "$archive" ]]; then
         printf 'Загружаем готовую сборку Seppia\n'
         curl -fsSL --retry 4 --retry-delay 2 --connect-timeout 12 --speed-limit 32768 --speed-time 45 --max-time 300 \
-            "https://github.com/jimbokl/rentgpu-fast/releases/download/v0.1.0/$archive" -o "$archive.part"
+            "https://github.com/jimbokl/rentgpu-fast/releases/download/$runtime_release/$archive" -o "$archive.part"
         mv -f -- "$archive.part" "$archive"
     fi
-    sha256sum --status -c runtime.sha256
+    sha256sum --status -c "$runtime_manifest"
     gzip -dc "$archive" > bin/seppia.part
     chmod 755 bin/seppia.part
     mv -f -- bin/seppia.part bin/seppia

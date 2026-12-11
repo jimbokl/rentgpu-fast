@@ -50,6 +50,32 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   assert.equal(proxy.inference().requests, 0);
 });
 
+test("routes the dedicated Pi endpoint only while the matching profile is ready", async t => {
+  const received = [];
+  const upstream = createServer((req, res) => {
+    received.push(req.url);
+    req.resume();
+    req.once("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ usage: { prompt_tokens: 3, completion_tokens: 1 } }));
+    });
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const base = `http://127.0.0.1:${await proxy.listen()}/seppia-dflash2/v1`;
+  proxy.allow(true, "strata");
+  assert.equal((await fetch(`${base}/models`)).status, 409);
+  assert.deepEqual(received, []);
+  proxy.allow(true, "seppia-dflash2");
+  assert.equal((await fetch(`${base}/models`)).status, 200);
+  const response = await fetch(`${base}/chat/completions`, { method: "POST", body: JSON.stringify({ messages: [] }) });
+  assert.equal(response.status, 200);
+  await response.json();
+  assert.deepEqual(received, ["/v1/models", "/v1/chat/completions"]);
+  assert.equal(proxy.inference().requests, 1);
+});
+
 test("parses split UTF-8 SSE events and tracks GPU energy only between observed samples", () => {
   const reader = usageReader(true);
   const encoded = Buffer.from('data: {"error":{"message":"сбой"}}\r\n\r\ndata: {"usage":\r\ndata: {"prompt_tokens":24,"completion_tokens":8}}\r\n\r\n');

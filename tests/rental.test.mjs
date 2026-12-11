@@ -35,7 +35,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [], vastCatalogError: false,
-    gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
+    gpuModel: "rtx-4090", offerId: 71, setupStage: "ready", drafter: "none",
     vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending",
     vastOffers: [96], vastOfferErrors: new Map(), vastMinMbps: 1000 };
   t.mock.method(Date, "now", () => state.now);
@@ -54,6 +54,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
     const url = new URL(input);
     if (url.host === "127.0.0.1:18198") {
       if (url.pathname === "/health") return Response.json({ loaded: true, max_context: state.healthContext, model: "qwen4-35b-a3b-abliterated-q3-strata-1m" });
+      if (url.pathname === "/v1/stats") return Response.json({ drafter: { kind: state.drafter } });
       assert.equal(url.pathname, "/metrics");
       return Response.json({ requests: [{ decode_ms: 500, engine_generated: 101, first_engine_token_s: 0.13,
         prompt_total: 196000, prompt_read: 1000, reused: 100000, prompt_ms: 120, finish: "stop" }] });
@@ -571,6 +572,40 @@ test("launches the 1M context on Strata and blocks an incompatible engine before
   state.healthContext = long.context;
   await tick();
   assert.equal(actions.status().phase, "ready");
+});
+
+test("keeps the fixed Seppia profile separate and waits for active DFlash2 at 200K", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  const previous = { ...options, context: 1048576 };
+  await actions.generation(previous);
+  const expected = { ...previous, context: 204800, dflash: true };
+  const selected = await actions.set_engine("seppia-dflash2");
+  assert.equal(selected.selectedEngine, "seppia-dflash2");
+  assert.deepEqual(selected.generation, expected);
+  assert.deepEqual(memory.get("generation-options"), previous);
+  assert.equal(memory.get("engine-profile"), "seppia-dflash2");
+  await actions.set_engine("strata");
+  assert.deepEqual(actions.status().generation, previous);
+  await actions.set_engine("seppia-dflash2");
+
+  const quote = await actions.preflight({ rebuild: true, dflash: false });
+  assert.equal(quote.problem, null);
+  assert.equal(quote.offer.downloadGb, 31.671330184);
+  state.setupStage = "missing";
+  await actions.start(null);
+  await tick();
+  assert.deepEqual(memory.get("managed-rental").generation, expected);
+  assert.ok(state.commands.some(call => call[0] === "/usr/bin/scp" && call.some(arg => arg.endsWith("/runtime-context.sha256"))));
+  assert.ok(state.commands.some(call => call.at(-1).includes("prepare-cloud.sh dflash2 context")));
+  state.setupStage = "ready";
+  await tick(21_000);
+  assert.ok(state.commands.some(call => call.at(-1) === "bash /workspace/qwen4-seppia-dflash2/start-cloud.sh 8098 204800 dflash2"));
+  await tick();
+  assert.equal(actions.status().ready, false);
+  state.drafter = "dflash2";
+  await tick();
+  assert.equal(actions.status().ready, true);
+  assert.equal(actions.status().engine, "seppia-dflash2");
 });
 
 test("quotes and starts the chosen GPU, then stops a mismatched instance before setup", async t => {

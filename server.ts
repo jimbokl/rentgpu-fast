@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { contextWindows, defaultGeneration, generationSchema, supportsContext, withContext, type Generation } from "./generation.ts";
+import { contextWindows, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
@@ -22,10 +22,11 @@ const piConfig = `${assets}/rentgpu-fast/install-model.py`;
 const freehandDir = `${assets}/rentgpu-fast/freehand`;
 const opencodeDir = `${assets}/rentgpu-fast/opencode`;
 const modelId = "qwen4-35b-a3b-abliterated-q3-strata-1m";
-const engineSchema = z.enum(["seppia", "strata"]);
+const seppiaFiles = ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "shared-weights.sh"];
 const engineFiles = {
   strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json", "shared-weights.sh"] },
-  seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "runtime.sha256", "shared-weights.sh"] },
+  seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: [...seppiaFiles, "runtime.sha256"] },
+  [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256"] },
 } as const;
 const socket = `${homedir()}/.ssh/tera-qwen-agent.sock`;
 const oldSocket = `${homedir()}/.ssh/tera-qwen-control.sock`;
@@ -43,13 +44,14 @@ const meterKey = "rental-meter";
 const receiptsKey = "rental-receipts";
 const maxReceipts = 50;
 const optionsKey = "generation-options";
+const engineKey = "engine-profile";
 const gpuModelKey = "gpu-model";
 const providerKey = "rental-provider";
 const planKey = "rental-plan";
 type Drafting = "dflash2" | "off";
-function inspectSetup(remoteDir: string, drafting: Drafting, engine: z.infer<typeof engineSchema>) {
+function inspectSetup(remoteDir: string, drafting: Drafting, engine: EngineProfile) {
   // Seppia writes ranges into a sparse file. Strata appends to a sequential file.
-  const sparse = engine === "seppia";
+  const sparse = engine !== "strata";
   return `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
 if test -f serve.failed; then printf serve-failed
@@ -60,8 +62,8 @@ elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '${sparse ? "%b" : "%s"}\\n' 2>/dev/null | awk '{sum += $1 * ${sparse ? 512 : 1}} END {printf "%.0f", sum}'
 else printf missing; fi`;
 }
-const beginSetup = (remoteDir: string, drafting: Drafting) => `cd ${remoteDir}
-nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
+const beginSetup = (remoteDir: string, drafting: Drafting, engine: EngineProfile) => `cd ${remoteDir}
+nohup bash prepare-cloud.sh ${drafting}${engine === seppiaDflashProfile ? " context" : ""} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
@@ -124,7 +126,7 @@ const receiptSchema = z.object({
 type Receipt = z.infer<typeof receiptSchema>;
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
-  engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
+  engine: engineSchema.nullable(), selectedEngine: engineSchema, canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
@@ -146,6 +148,7 @@ export const rpcContract = defineRpcContract({
   configure_vast: { input: vastKeySchema, output: statusSchema },
   set_provider: { input: providerSchema, output: statusSchema },
   set_gpu: { input: gpuModelSchema, output: statusSchema },
+  set_engine: { input: engineSchema, output: statusSchema },
   set_plan: { input: rentalPlanSchema, output: statusSchema },
   set_context: { input: z.literal(contextWindows), output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
@@ -173,13 +176,17 @@ const closeTunnel = (endpoint: SshEndpoint, path = socket) => run("/usr/bin/ssh"
 const tunnelIsRunning = (endpoint: SshEndpoint, signal: AbortSignal) =>
   run("/usr/bin/ssh", [...sshArgs(endpoint.port), "-S", socket, "-O", "check", sshHost(endpoint)], { timeout: 3500, signal }).then(() => true, () => false);
 
-async function ready(context: number, signal: AbortSignal) {
+async function ready(context: number, signal: AbortSignal, requireDflash: boolean) {
   try {
-    const response = await fetch(`http://127.0.0.1:${tunnelPort}/health`, {
+    const fetchStatus = (path: string) => fetch(`http://127.0.0.1:${tunnelPort}${path}`, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(healthTimeout)]),
     });
+    const response = await fetchStatus("/health");
     const health = await response.json();
-    return response.ok && health.loaded === true && health.max_context === context && health.model === modelId;
+    if (!response.ok || health.loaded !== true || health.max_context !== context || health.model !== modelId) return false;
+    if (!requireDflash) return true;
+    const stats = await fetchStatus("/v1/stats");
+    return stats.ok && (await stats.json()).drafter?.kind === "dflash2";
   } catch { return false; }
 }
 
@@ -263,6 +270,9 @@ export default async function plugin(bb: BbPluginApi) {
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
+  let selectedEngine = engineSchema.safeParse(await bb.storage.kv.get(engineKey)).data ?? "strata";
+  const selectedGeneration = () => profileGeneration(selectedEngine, generation);
+  const engineFor = (options: StartOptions | null) => options?.engine ?? (options?.benchmark ? "strata" : selectedEngine);
   let selectedGpu = gpuModelSchema.safeParse(await bb.storage.kv.get(gpuModelKey)).data ?? defaultGpu;
   let selectedProvider = providerSchema.safeParse(await bb.storage.kv.get(providerKey)).data ?? defaultProvider;
   let plan = rentalPlanSchema.safeParse(await bb.storage.kv.get(planKey)).data ?? defaultRentalPlan;
@@ -275,7 +285,7 @@ export default async function plugin(bb: BbPluginApi) {
   const tokenFor = (provider: RentalProviderId) => provider === "vast" ? credentials.vastApiKey : credentials.apiToken;
   const token = () => tokenFor(providerId());
   const proxy = modelProxy();
-  proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : generation));
+  proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : selectedGeneration()));
   const savedMeter = meterSchema.safeParse(await bb.storage.kv.get(meterKey)).data;
   let receipts = z.array(receiptSchema).safeParse(await bb.storage.kv.get(receiptsKey)).data ?? [];
   let meter = (savedMeter?.provider ?? defaultProvider) === providerId() && (!rental || savedMeter?.id === rental.id) ? savedMeter : undefined;
@@ -407,7 +417,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const canStop = () => Boolean(rental && !rental.cancelPending && !rental.stopping && instance?.status !== "stopped"
     && (rental.id || rental.provider === "vast"));
-  const syncPi = (value: Generation) => run("/usr/bin/python3", [piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput)], { timeout: 5000 });
+  const syncPi = (value: Generation, engine: EngineProfile) => run("/usr/bin/python3", [
+    piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput),
+    ...(engine === seppiaDflashProfile ? ["--profile", engine] : []),
+  ], { timeout: 5000 });
 
   async function persistMeter(id: number) {
     const inference = proxy.inference();
@@ -472,9 +485,9 @@ export default async function plugin(bb: BbPluginApi) {
       ? download.bytesPerSecond : null;
     return {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
-      engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, canUseStrata, metrics,
+      engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
-      generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
+      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), inference: proxy.inference(), gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
       download: download ? download.bytes / weightsBytes : null,
@@ -512,7 +525,7 @@ export default async function plugin(bb: BbPluginApi) {
     const config = engineFiles[engine];
     const model = rental?.generation ?? defaultGeneration;
     const drafting = model.dflash ? "dflash2" : "off";
-    const launchArgs = `${engine === "seppia" ? "8098 " : ""}${model.context} ${drafting}`;
+    const launchArgs = `${engine === "strata" ? "" : "8098 "}${model.context} ${drafting}`;
     connection = controller;
     const signal = AbortSignal.any([controller.signal, abort.signal]);
     connecting = (async () => {
@@ -536,7 +549,7 @@ export default async function plugin(bb: BbPluginApi) {
             const scpArgs = args.map(arg => arg === "-p" ? "-P" : arg);
             const setupFiles = config.files.map(file => `${config.local}/${file}`);
             await run("/usr/bin/scp", [...scpArgs, ...setupFiles, `${host}:${config.remote}/`], { timeout: 120000, signal });
-            await remote(beginSetup(config.remote, drafting));
+            await remote(beginSetup(config.remote, drafting, engine));
           }
           if (stage !== "ready" && !retryStrata) {
             if (!signal.aborted) {
@@ -572,7 +585,7 @@ export default async function plugin(bb: BbPluginApi) {
       connect(endpoint, hostId, current.rebuild === true, true);
       return;
     }
-    if (await ready((current.generation ?? defaultGeneration).context, abort.signal)) {
+    if (await ready((current.generation ?? defaultGeneration).context, abort.signal, current.engine === seppiaDflashProfile && !isReady)) {
       healthFailures = 0;
       if (!hasBeenReady) {
         if (!current.verified) await store({ ...current, verified: true, readyAt: Date.now() });
@@ -580,12 +593,12 @@ export default async function plugin(bb: BbPluginApi) {
         proxy.reset();
         proxy.arm();
       }
-      proxy.allow(true);
+      proxy.allow(true, current.engine ?? "strata");
       isReady = true;
       sampleGpu(hostId, endpoint);
       if (Date.now() - lastMetricsAt >= 8000) {
         lastMetricsAt = Date.now();
-        const seppia = current.engine === "seppia";
+        const seppia = current.engine !== undefined && current.engine !== "strata";
         try {
           const response = await fetch(`http://127.0.0.1:${tunnelPort}${seppia ? "/v1/stats" : "/metrics"}`, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]) });
           if (response.ok) {
@@ -804,7 +817,8 @@ export default async function plugin(bb: BbPluginApi) {
     const gpuModel = selectedGpu;
     const usdRub = currentPlan.usdRub ?? defaultUsdRub;
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const downloadGb = (weightsBytes + ((options?.dflash ?? generation.dflash) ? draftBytes : 0)) / 1e9;
+    const model = profileGeneration(selectedEngine, { ...generation, dflash: options?.dflash ?? generation.dflash });
+    const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
     const billedHours = (currentPlan.workMinutes + currentPlan.setupMinutes) / 60;
     const quotes = await Promise.all(providerSchema.options.map(async provider => {
       try {
@@ -826,7 +840,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой GPU.");
     if (providerId() === "vast" && isolated.hasLease()) throw new Error("Сначала завершите отдельный стенд Vast.ai.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
-    const engine = options?.engine ?? "strata";
+    const engine = engineFor(options);
+    model = profileGeneration(engine, model);
     if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
     if (!supportsGpu(engine, gpu)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
     const hardware = gpuProfiles[gpu];
@@ -876,11 +891,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function start(options: StartOptions | null, excludedOffer?: number, model = generation, gpu = selectedGpu) {
     if (rental || legacyId) return readStatus();
+    model = profileGeneration(engineFor(options), model);
     const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model, gpu, excludedOffer);
     if (preview.problem) throw new Error(preview.problem);
     const benchmark = options?.benchmark;
     if (!benchmark) {
-      await syncPi(model);
+      await syncPi(model, engine);
       proxy.setGeneration(model);
     }
     previousInstance = null;
@@ -929,10 +945,12 @@ export default async function plugin(bb: BbPluginApi) {
   });
   async function saveGeneration(value: Generation) {
     if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
-    await syncPi(value);
+    if (selectedEngine === seppiaDflashProfile) value = { ...withContext(value, generation.context), dflash: generation.dflash };
+    const model = profileGeneration(selectedEngine, value);
+    await syncPi(model, selectedEngine);
     await bb.storage.kv.set(optionsKey, value);
     generation = value;
-    proxy.setGeneration(value);
+    proxy.setGeneration(model);
     message = null;
   }
   async function configure(provider: RentalProviderId, value: string) {
@@ -979,6 +997,15 @@ export default async function plugin(bb: BbPluginApi) {
       selectedGpu = gpu;
       message = null;
     }),
+    set_engine: engine => safely(async () => {
+      if (rental || legacyId) throw new Error("Выбрать профиль можно между арендами.");
+      const model = profileGeneration(engine, generation);
+      await syncPi(model, engine);
+      await bb.storage.kv.set(engineKey, engine);
+      selectedEngine = engine;
+      proxy.setGeneration(model);
+      message = null;
+    }),
     set_plan: value => safely(async () => {
       if (rental || legacyId) throw new Error("План спринтов можно изменить между арендами.");
       await bb.storage.kv.set(planKey, value);
@@ -1018,7 +1045,8 @@ export default async function plugin(bb: BbPluginApi) {
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
       if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");
-      if (!supportsContext(engine, generation.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
+      const model = profileGeneration(engine, generation);
+      if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
       const current = await api().get(id);
       const created = Date.parse(current.created_at ?? "");
       const gpu = gpuModelSchema.safeParse(current.gpu);
@@ -1026,9 +1054,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (!supportsGpu(engine, gpu.data)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
       const config = engineFiles[engine];
       await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]);
-      await syncPi(generation);
-      proxy.setGeneration(generation);
-      await store({ id, requestedAt: created, rebuild: true, minMbps, engine, generation, gpuModel: gpu.data });
+      await syncPi(model, engine);
+      proxy.setGeneration(model);
+      await store({ id, requestedAt: created, rebuild: true, minMbps, engine, generation: model, gpuModel: gpu.data });
       instance = current;
       message = null;
       poll();
