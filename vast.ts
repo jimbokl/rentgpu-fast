@@ -21,6 +21,7 @@ const rowSchema = z.object({
   ssh_host: z.string().nullish(), ssh_port: z.number().int().min(1).max(65535).nullish(),
 });
 const publicKeySchema = z.object({ public_key: z.string(), deleted_at: z.string().nullish() });
+const launchErrorSchema = z.object({ error: z.string().optional(), msg: z.string().optional() });
 const keyListSchema = z.array(publicKeySchema).or(z.object({ ssh_keys: z.array(publicKeySchema) }).transform(value => value.ssh_keys));
 const chargesPageSchema = z.object({ success: z.literal(true), next_token: z.string().nullish(),
   results: z.array(z.object({ source: z.string().nullish(), type: z.string(), amount: z.number(),
@@ -30,6 +31,10 @@ const trafficChargeTypes = ["bwd", "bwu"];
 const supportedChargeTypes = new Set([...rentalChargeTypes, ...trafficChargeTypes]);
 const gpuName = (name: string) => gpuModelSchema.safeParse(name.trim().toLowerCase().replace(/ +|_/g, "-")).data;
 const hostPattern = /^ssh\d*\.vast\.ai$/i;
+
+class VastOfferUnavailable extends RentalProviderError {
+  get offerUnavailable() { return true; }
+}
 
 function rowToInstance(row: z.infer<typeof rowSchema>): Instance {
   const actual = row.actual_status;
@@ -58,6 +63,16 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
       signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]), redirect: "error",
     }).catch(() => { throw new Error("Vast.ai не ответил. Состояние аренды пока неизвестно."); });
     if (!response.ok) {
+      if (method === "PUT" && path.startsWith("/asks/") && [400, 404, 410].includes(response.status)) {
+        const detail = launchErrorSchema.safeParse(await response.json().catch(() => null)).data;
+        const code = /^error (\d{3}\/\d{1,6}):\s*(no_such_ask\b)?/.exec(detail?.msg ?? "");
+        if (response.status === 410 || detail?.error === "no_such_ask" || code?.[2]) {
+          throw new VastOfferUnavailable("Предложение Vast.ai больше недоступно.", response.status);
+        }
+        if (code?.[1]?.startsWith(`${response.status}/`)) {
+          throw new RentalProviderError(`Vast.ai отклонил запрос аренды (${code[1]}).`, response.status);
+        }
+      }
       const message = response.status === 401 || response.status === 403
         ? "Проверьте API-ключ Vast.ai и его права." : `Vast.ai ответил HTTP ${response.status}.`;
       throw new RentalProviderError(message, response.status);

@@ -52,6 +52,7 @@ python3 benchmarks/compare.py \
 На отдельной уже запущенной Linux RTX 4090 откройте копию репозитория и выполните:
 
 ```bash
+mkdir -p /workspace
 python3 benchmarks/same_host.py --workspace /workspace --replay benchmarks/coding-replay.json
 ```
 

@@ -36,7 +36,8 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [], vastCatalogError: false,
     gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
-    vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending" };
+    vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending",
+    vastOffers: [96], vastOfferErrors: new Map() };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -88,10 +89,10 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
           assert.equal(query.allocated_storage, 80);
           assert.equal(query.gpu_name.eq, "RTX 4090");
           assert.equal(query.inet_down.gte, 1000);
-          return Response.json({ offers: [{ id: 96, gpu_name: "RTX 4090", num_gpus: 1, gpu_ram: 24564,
+          return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: "RTX 4090", num_gpus: 1, gpu_ram: 24564,
             verification: "verified", rentable: true, rented: false, cpu_arch: "amd64", reliability2: 0.99,
             disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
-            search: { totalHour: 0.45, diskHour: 0.03 } }] });
+            search: { totalHour: 0.45, diskHour: 0.03 } })) });
         }
         case "/api/v1/instances/": {
           const filter = JSON.parse(url.searchParams.get("select_filters") ?? "{}");
@@ -99,13 +100,16 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
           const foreign = { ...current, id: 123, label: "customer-instance" };
           return Response.json({ success: true, next_token: null, instances: [foreign, ...(state.vastLabel && !state.vastRemoved ? [current] : [])] });
         }
-        case "/api/v0/asks/96/": {
+        case "/api/v0/asks/96/":
+        case "/api/v0/asks/97/": {
           assert.equal(init.method, "PUT");
           const setup = JSON.parse(init.body);
           assert.equal(setup.disk, 80);
           assert.equal(setup.runtype, "ssh_proxy");
           assert.equal(setup.cancel_unavail, true);
           assert.match(setup.label, /^rentgpu-fast-/);
+          const error = state.vastOfferErrors.get(url.pathname);
+          if (error) return Response.json(error.body, { status: error.status });
           state.vastLabel = setup.label;
           if (state.vastLostStart) throw new Error("response lost");
           return Response.json({ success: true, new_contract: 33 });
@@ -250,6 +254,28 @@ test("recovers a lost Vast launch by its exact label and refuses to delete a for
   state.vastForeignLabel = false;
   await tick();
   assert.equal(state.vastDeletes, 1);
+});
+
+test("falls through a documented unavailable Vast offer without treating an invalid request as unavailable", async t => {
+  const { actions, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  state.vastOffers = [96, 97];
+  const errors = state.vastOfferErrors;
+  errors.set("/api/v0/asks/96/", { status: 400, body: { error: "invalid_args",
+    msg: "error 400/3467: Invalid request with private provider details" } });
+  const rejected = await actions.start_benchmark({ minutes: 32, maxUsd: 0.75 });
+  assert.equal(rejected.phase, "off");
+  assert.match(rejected.message, /400\/3467/);
+  assert.doesNotMatch(rejected.message, /private provider details/);
+  assert.ok(!state.requests.some(([method, path]) => method === "PUT" && path === "/api/v0/asks/97/"));
+
+  errors.set("/api/v0/asks/96/", { status: 404, body: { error: "invalid_args",
+    msg: "error 404/3603: no_such_ask Instance type by id 96 is not available." } });
+  const started = await actions.start_benchmark({ minutes: 32, maxUsd: 0.75 });
+  assert.equal(started.phase, "benchmark");
+  assert.equal(memory.get("managed-rental").offerId, 97);
+  assert.equal(memory.get("managed-rental").label, state.vastLabel);
 });
 
 test("enforces the benchmark quote and deadline without setting up a chat engine", async t => {
