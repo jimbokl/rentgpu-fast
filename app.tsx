@@ -502,6 +502,12 @@ function useThreadHeaderStatus(threadIds: readonly string[]) {
 
 export default definePluginApp(app => {
   app.slots.navPanel({ id: "hour-slot", path: "session", title: "RentGPU Fast", icon: "Timer", component: () => <SlotPanel /> });
+  app.commands.register({
+    id: "open-rental-panel",
+    title: "RentGPU Fast · Открыть панель аренды",
+    isAvailable: ({ threadId }) => threadId !== null,
+    run({ experimental_panel }) { experimental_panel.openTab({ tab: rentalTab }); },
+  });
   app.experimental_sidebarFooter.register({ kind: "disclosure", id: "gpu-rental", label: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel });
   app.slots.experimental_tab({ ...rentalTab, title: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel, layout: "flush" });
   app.slots.experimental_threadAction({

@@ -44,6 +44,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   let release;
   let service;
   let actions;
+  let cli;
   const providers = [];
   const instance = () => ({ id: 33, status: state.providerStatus, billing: state.providerBilling,
     gpu: state.gpuModel, gpu_count: 1, template: "pytorch", workspace_ready: true,
@@ -155,7 +156,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   await plugin({ providers: { register(value) { providers.push(value); } },
     settings: { define: () => ({ get: async () => (apiToken ? { apiToken } : {}), onChange() {}, async experimental_set() {} }) },
     storage: { kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
-    rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register() {} },
+    rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register(command) { cli = command; } },
     background: { service(_name, handlers) { service = handlers; } }, onDispose(handler) { release = handler; },
   });
   const controller = new AbortController();
@@ -165,8 +166,37 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
   await flush();
   const tick = async (ms = 3500) => { state.now += ms; state.wake(); await flush(); };
-  return { actions, tick, memory, provider: providers[0], providers };
+  return { actions, tick, memory, provider: providers[0], providers, cli };
 }
+
+test("BB CLI reads the cached status and compares public catalogs without renting", async t => {
+  const { actions, cli, memory } = await fixture(t);
+  const before = state.requests.length;
+  const help = await cli.run(["compare", "--help"], {});
+  assert.equal(help.exitCode, 0);
+  assert.match(help.stdout, /--json/);
+  assert.match((await cli.run(["summary"], {})).stdout, /сервер выключен/);
+  assert.deepEqual(JSON.parse((await cli.run(["status"], {})).stdout), actions.status());
+  assert.deepEqual(JSON.parse((await cli.run(["history"], {})).stdout), []);
+  assert.equal(state.requests.length, before);
+
+  const comparison = await cli.run(["compare"], {});
+  assert.equal(comparison.exitCode, 0);
+  assert.match(comparison.stdout, /Тераферма.+₽\/спринт/);
+  assert.match(comparison.stdout, /Vast\.ai.+₽\/спринт/);
+  assert.deepEqual(state.requests.slice(before).sort(), [["GET", "/api/offers"], ["POST", "/api/v0/bundles/"]]);
+
+  state.vastCatalogError = true;
+  const result = await cli.run(["compare", "--json"], {});
+  assert.equal(result.exitCode, 0);
+  const quotes = JSON.parse(result.stdout).quotes;
+  assert.ok(quotes.find(quote => quote.provider === "teraferma").costs.sessionRub > 0);
+  assert.equal(quotes.find(quote => quote.provider === "vast").costs, null);
+  assert.equal((await cli.run(["start"], {})).exitCode, 1);
+  assert.equal(memory.has("managed-rental"), false);
+  assert.equal(state.startCount, 0);
+  assert.equal(state.vastLabel, null);
+});
 
 test("quotes Vast in USD without a key, then runs the managed SSH and confirmed stop lifecycle", async t => {
   const { actions, tick, memory } = await fixture(t);

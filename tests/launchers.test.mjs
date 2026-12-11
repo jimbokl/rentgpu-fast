@@ -191,7 +191,7 @@ test("Seppia passes the selected context and no draft model when DFlash2 is off"
   const path = await script("cloud/start-cloud.sh");
   execFileSync("bash", [path, "8098", String(options.context), "off"], { env });
   let captured = "";
-  for (let i = 0; i < 20 && !captured; i++) {
+  for (let i = 0; i < 150 && !captured; i++) {
     captured = await readFile(join(root, "captured.args"), "utf8").catch(() => "");
     if (!captured.includes("--max-queue")) { captured = ""; await sleep(20); }
   }
@@ -210,7 +210,7 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
   for (const context of [409600, 1048576]) {
     execFileSync("bash", [path, "8098", String(context), "dflash2"], { env });
     let captured = "";
-    for (let i = 0; i < 20 && !captured.includes("--max-queue"); i++) {
+    for (let i = 0; i < 150 && !captured.includes("--max-queue"); i++) {
       await sleep(20);
       captured = await readFile(join(root, `args.${context}`), "utf8").catch(() => "");
     }

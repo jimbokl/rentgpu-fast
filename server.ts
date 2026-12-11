@@ -13,6 +13,7 @@ import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySch
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
 import { defaultProvider, defaultRentalPlan, defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
 import { vast } from "./vast.ts";
+import { rentalCli } from "./rental-cli.ts";
 
 const run = promisify(execFile);
 const legacyEndpoint = { host: "teraferma.io", user: "root" } as const;
@@ -1114,17 +1115,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     stop: () => safely(() => requestStop("manual")),
   });
-  bb.cli.register({
-    name: "tera-qwen-slot", summary: "Управление арендой GPU для Qwen",
-    commands: [
-      { name: "status", summary: "Статус аренды", usage: "bb tera-qwen-slot status" },
-      { name: "history", summary: "Последние завершённые аренды", usage: "bb tera-qwen-slot history" },
-    ],
-    async run([action]) {
-      return { exitCode: 0, stdout: action === "status" ? JSON.stringify(readStatus())
-        : action === "history" ? JSON.stringify(receipts) : "bb tera-qwen-slot status|history" };
-    },
-  });
+  bb.cli.register(rentalCli(readStatus, () => receipts, () => compareProviders(null)));
   bb.background.service("qwen-session", {
     async start(signal) {
       if (old.success) await closeTunnel({ ...legacyEndpoint, port: old.data.port }, oldSocket);
