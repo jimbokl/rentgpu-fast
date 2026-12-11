@@ -64,7 +64,8 @@ nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
 const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
-const benchmarkPlanSchema = z.object({ minutes: z.number().int().positive(), maxUsd: z.number().positive(), dflash: z.boolean().optional() });
+const benchmarkPlanSchema = z.object({ minutes: z.number().int().positive(), maxUsd: z.number().positive(),
+  dflash: z.boolean().optional(), minMbps: z.number().int().positive().optional() });
 const benchmarkLeaseSchema = benchmarkPlanSchema.extend({ stopAt: z.number(), downloadUsd: z.number().nonnegative() });
 const rentalSchema = z.object({
   id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(), readyAt: z.number().optional(),
@@ -970,7 +971,7 @@ export default async function plugin(bb: BbPluginApi) {
     start_benchmark: benchmark => safely(async () => {
       if (providerId() !== "vast") throw new Error("Для замера выберите Vast.ai.");
       const model = withContext({ ...generation, dflash: benchmark.dflash ?? true }, 204800);
-      await start({ rebuild: true, benchmark }, undefined, model, defaultGpu);
+      await start({ rebuild: true, minMbps: benchmark.minMbps, benchmark }, undefined, model, defaultGpu);
     }),
     benchmark_access: async () => {
       if (!rental?.benchmark || !rental.label) return null;

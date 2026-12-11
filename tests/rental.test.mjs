@@ -37,7 +37,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [], vastCatalogError: false,
     gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
     vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending",
-    vastOffers: [96], vastOfferErrors: new Map() };
+    vastOffers: [96], vastOfferErrors: new Map(), vastMinMbps: 1000 };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -88,7 +88,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
           const query = JSON.parse(init.body);
           assert.equal(query.allocated_storage, 80);
           assert.equal(query.gpu_name.eq, "RTX 4090");
-          assert.equal(query.inet_down.gte, 1000);
+          assert.equal(query.inet_down.gte, state.vastMinMbps);
           return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: "RTX 4090", num_gpus: 1, gpu_ram: 24564,
             verification: "verified", rentable: true, rented: false, cpu_arch: "amd64", reliability2: 0.99,
             disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
@@ -286,10 +286,12 @@ test("enforces the benchmark quote and deadline without setting up a chat engine
   assert.equal(limited.phase, "off");
   assert.match(limited.message, /в пределах бюджета замера/i);
   assert.equal(state.vastLabel, null);
-  const started = await actions.start_benchmark({ minutes: 30, maxUsd: 0.75 });
+  state.vastMinMbps = 1250;
+  const started = await actions.start_benchmark({ minutes: 30, maxUsd: 0.75, minMbps: 1250 });
   assert.equal(started.phase, "benchmark");
   assert.equal(started.deadline, state.now + 30 * 60_000);
   assert.equal(started.engine, null);
+  assert.equal(memory.get("managed-rental").minMbps, 1250);
   assert.equal((await actions.benchmark_access()).ssh, null);
   await tick();
   assert.deepEqual((await actions.benchmark_access()).ssh, { host: "ssh5.vast.ai", user: "root", port: 33001 });
