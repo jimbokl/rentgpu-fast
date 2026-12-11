@@ -38,11 +38,26 @@ runtime() {
         mv -f -- "$archive.part" "$archive"
     fi
     sha256sum --status -c "$runtime_manifest"
-    gzip -dc "$archive" > bin/seppia.part
-    chmod 755 bin/seppia.part
-    mv -f -- bin/seppia.part bin/seppia
     export LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-    if ldd bin/seppia | grep -q 'not found'; then
+    local binary=bin/seppia
+    local deps=(ldd)
+    if [[ "$runtime_manifest" == runtime-context.sha256 ]]; then
+        source ./runtime-compat.sh
+        use_container_cuda
+        if runtime_compat_required; then
+            prepare_runtime_compat
+            local lib="$PWD/bin/noble-runtime/usr/lib/x86_64-linux-gnu"
+            binary=bin/seppia.elf
+            deps=("$lib/ld-linux-x86-64.so.2" --library-path "$lib:$LD_LIBRARY_PATH" --list)
+        fi
+    fi
+    gzip -dc "$archive" > "$binary.part"
+    chmod 755 "$binary.part"
+    mv -f -- "$binary.part" "$binary"
+    if [[ "$binary" != bin/seppia ]]; then write_compat_launcher; fi
+    local linked
+    linked=$("${deps[@]}" "$binary" 2>&1) || true
+    if [[ "$linked" == *"not found"* || "$linked" == *"cannot open shared object file"* ]]; then
         . /etc/os-release
         local distro="ubuntu${VERSION_ID//./}"
         curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \

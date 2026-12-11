@@ -71,16 +71,27 @@ test("Seppia prepares shared weights with no draft and fetches the pinned draft 
   assert.match(onLog, /RadixArk.+\/resolve\/[a-f0-9]{40}\/model\.safetensors/);
 });
 
-test("the fixed Seppia profile downloads and verifies its own runtime", async t => {
+test("the fixed Seppia profile verifies its runtime and isolates newer libraries on Ubuntu 22.04", async t => {
   const { root, env, prepare, stub } = await setupSandbox(t, "cloud");
+  await writeFile(join(root, "runtime-compat.sh"), await readFile(shell("cloud/runtime-compat.sh")));
   await writeFile(join(root, "shard-sizes.txt"), "10 20\n");
   await stub("python3", 'touch "$3"');
   await stub("gzip", `printf '%s\\n' '#!/bin/sh' 'exit 0'`);
   await stub("sha256sum", 'case "$3" in runtime*.sha256) printf "%s\\n" "$3" >> manifests.log ;; esac');
-  await stub("ldd", "exit 0");
+  await stub("getconf", 'printf "%s\\n" "glibc 2.35"');
+  await stub("dpkg", "exit 0");
+  await stub("mv", 'if [ "$1" = -T ]; then shift; fi\nexec /bin/mv "$@"');
+  await stub("dpkg-deb", `set -eu
+lib="$3/usr/lib/x86_64-linux-gnu"
+mkdir -p "$lib"
+printf '%s\\n' '#!/bin/sh' 'exit 0' > "$lib/ld-linux-x86-64.so.2"
+chmod 755 "$lib/ld-linux-x86-64.so.2"`);
   execFileSync("bash", [prepare, "dflash2", "context"], { env });
-  assert.match(await readFile(join(root, "downloads.log"), "utf8"), /seppia-context-cuda128-v1\/seppia-sm89-linux-x86_64\.gz/);
+  const downloads = await readFile(join(root, "downloads.log"), "utf8");
+  assert.match(downloads, /seppia-context-cuda128-v1\/seppia-sm89-linux-x86_64\.gz/);
+  assert.equal((downloads.match(/archive\.ubuntu\.com/g) ?? []).length, 3);
   assert.equal(await readFile(join(root, "manifests.log"), "utf8"), "runtime-context.sha256\n");
+  assert.match(await readFile(join(root, "bin", "seppia"), "utf8"), /noble-runtime[\s\S]*seppia\.elf/);
 });
 
 test("Strata waits for source extraction and builds without downloading or converting a draft pack", async t => {

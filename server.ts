@@ -26,7 +26,7 @@ const seppiaFiles = ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "ra
 const engineFiles = {
   strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json", "shared-weights.sh"] },
   seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: [...seppiaFiles, "runtime.sha256"] },
-  [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256"] },
+  [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256", "runtime-compat.sh"] },
 } as const;
 const socket = `${homedir()}/.ssh/tera-qwen-agent.sock`;
 const oldSocket = `${homedir()}/.ssh/tera-qwen-control.sock`;

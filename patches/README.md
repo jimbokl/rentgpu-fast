@@ -29,6 +29,6 @@ cmake --build build-cpu --parallel 4 --target test_tool_loop test_serve_stats_ht
 ctest --test-dir build-cpu -R '^(tool_loop|serve_stats_http|text_stream)$' --output-on-failure
 ```
 
-The **Seppia · DFlash2 · 200K** profile pins the build with this patch and verifies the archive against `cloud/runtime-context.sha256`. It targets Linux x86-64, SM 8.9 and CUDA 12.8 with glibc 2.38 or newer. [Pinned build](https://github.com/jimbokl/rentgpu-fast/releases/tag/seppia-context-cuda128-v1)
+The **Seppia · DFlash2 · 200K** profile pins the build with this patch and verifies the archive against `cloud/runtime-context.sha256`. It targets Linux x86-64, SM 8.9 and CUDA 12.8 with glibc 2.38 or newer. On Ubuntu 22.04 the setup extracts the pinned Ubuntu 24.04 runtime packages into the engine directory and verifies their checksums before using them for Seppia. [Pinned build](https://github.com/jimbokl/rentgpu-fast/releases/tag/seppia-context-cuda128-v1)
 
 Seppia and the changes to it are subject to the included Business Source License 1.1. [Seppia license](SEPPIA-LICENSE) · [Third-party notices](SEPPIA-THIRD-PARTY-NOTICES.txt)

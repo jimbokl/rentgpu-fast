@@ -20,6 +20,10 @@ if [[ -e serve.failed ]]; then cat serve.failed >&2; exit 1; fi
 exec 9>serve.lock
 flock -n 9 || exit 0
 export LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
+if [[ -f runtime-compat.sh ]]; then
+    source ./runtime-compat.sh
+    use_container_cuda
+fi
 export SEPPIA_STOP_TOOL_LOOPS=1
 model="$root/model/UD-Q3_K_XL/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf"
 log="$root/logs/serve.log"
