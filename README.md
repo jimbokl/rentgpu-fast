@@ -45,4 +45,4 @@ cd rentgpu-fast
 
 `server.ts` управляет арендой, готовностью и SSH. `model-proxy.ts` проксирует запросы Pi и отслеживает активность. `strata/` и `cloud/` подготавливают Strata и Seppia соответственно. В `patches/` лежат изменения для форка Seppia, инструкция по сборке и лицензия Seppia Business Source License 1.1. [Бэклог](BACKLOG.md) · [Сборка Seppia](patches/README.md)
 
-`npm test` с Node.js 24 проверяет запуск с выбранными параметрами, прокси, счётчик, восстановление соединения и остановку на заглушках. `python3 tests/freehand-smoke.py ~/.local/share/rentgpu-fast/freehand/bin/freehand` отдельно прогоняет настоящую Freehand через локальную заглушку API. Эти тесты запускаются без аренды GPU.
+`npm test` с Node.js 24 проверяет запуск с выбранными параметрами, прокси, счётчик, восстановление соединения и остановку на заглушках. `node tests/freehand-smoke.mjs` отдельно прогоняет мост BB и настоящую Freehand через локальную заглушку API. Эти тесты запускаются без аренды GPU.
