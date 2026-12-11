@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 context=${1:-204800}
 drafting=${2:-dflash2}
 retry=${3:-}
-case "$context" in 32768|65536|131072|204800|1048576) ;; *) exit 2 ;; esac
+case "$context" in 32768|65536|131072|204800|409600|1048576) ;; *) exit 2 ;; esac
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 case "$retry" in ""|retry) ;; *) exit 2 ;; esac
 mkdir -p logs state cache/wide64-200k-spill

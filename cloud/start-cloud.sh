@@ -6,7 +6,7 @@ port=${1:-8098}
 context=${2:-204800}
 drafting=${3:-dflash2}
 [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port < 65536)) || exit 2
-case "$context" in 32768|65536|131072|204800) ;; *) exit 2 ;; esac
+case "$context" in 32768|65536|131072|204800|409600|1048576) ;; *) exit 2 ;; esac
 case "$drafting" in
     dflash2) drafter=(--drafter dflash2 --drafter-path "$root/draft") ;;
     off) drafter=(--drafter none) ;;

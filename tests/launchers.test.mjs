@@ -200,6 +200,26 @@ test("Seppia passes the selected context and no draft model when DFlash2 is off"
   assert.doesNotMatch(captured, /--drafter-path/);
 });
 
+test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
+  const { root, env, script, stub } = await sandbox(t, "seppia-long");
+  await Promise.all(["bin", "draft"].map(dir => mkdir(join(root, dir))));
+  for (const file of [".ready", "draft/config.json", "draft/model.safetensors"]) await writeFile(join(root, file), "");
+  await stub("flock", "exit 0");
+  await writeFile(join(root, "bin", "seppia"), '#!/bin/sh\nprintf "%s\\n" "$@" > "args.$8"\n', { mode: 0o755 });
+  const path = await script("cloud/start-cloud.sh");
+  for (const context of [409600, 1048576]) {
+    execFileSync("bash", [path, "8098", String(context), "dflash2"], { env });
+    let captured = "";
+    for (let i = 0; i < 20 && !captured.includes("--max-queue"); i++) {
+      await sleep(20);
+      captured = await readFile(join(root, `args.${context}`), "utf8").catch(() => "");
+    }
+    assert.match(captured, new RegExp(`--ctx\\n${context}\\n`));
+    assert.match(captured, /--drafter\ndflash2\n/);
+    assert.match(captured, /--quant\nkv=seal2,draft=int8\n/);
+  }
+});
+
 test("Strata streams KV at 1M, starts without a draft pack and records a crashed control process", async t => {
   const { root, env, script } = await sandbox(t, "strata");
   for (const dir of ["bin", "control"]) await mkdir(join(root, dir));
@@ -257,6 +277,11 @@ test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t 
   assert.equal(dedicated.baseUrl, "http://127.0.0.1:18098/seppia-dflash2/v1");
   assert.equal(dedicated.models[0].contextWindow, 204800);
   assert.equal(dedicated.models[0].id, model);
-  run(["--profile", "seppia-dflash2", "--context", "204800", "--max-tokens", String(options.maxTokens)]);
-  assert.equal(JSON.parse(await readFile(piFile, "utf8")).providers["rentgpu-seppia-dflash2"].models[0].maxTokens, options.maxTokens);
+  for (const [context, label] of [[409600, "400K"], [1048576, "1M"], [204800, "200K"]]) {
+    run(["--profile", "seppia-dflash2", "--context", String(context), "--max-tokens", String(options.maxTokens)]);
+    const current = JSON.parse(await readFile(piFile, "utf8")).providers["rentgpu-seppia-dflash2"].models[0];
+    assert.equal(current.contextWindow, context);
+    assert.equal(current.maxTokens, options.maxTokens);
+    assert.ok(current.name.endsWith(label));
+  }
 });

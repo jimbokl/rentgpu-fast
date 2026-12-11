@@ -560,9 +560,9 @@ test("launches the 1M context on Strata and blocks an incompatible engine before
   assert.deepEqual((await actions.set_context(long.context)).generation, long);
   const seppia = { rebuild: true, engine: "seppia" };
   const requestCount = state.requests.length;
-  assert.match((await actions.preflight(seppia)).problem, /1M выберите Strata/);
-  assert.match((await actions.start(seppia)).message, /1M выберите Strata/);
-  assert.match((await actions.attach({ id: 33, minMbps: 1000, engine: "seppia" })).message, /1M выберите Strata/);
+  assert.match((await actions.preflight(seppia)).problem, /больше 200K выберите Strata/);
+  assert.match((await actions.start(seppia)).message, /больше 200K выберите Strata/);
+  assert.match((await actions.attach({ id: 33, minMbps: 1000, engine: "seppia" })).message, /больше 200K выберите Strata/);
   assert.equal(state.requests.length, requestCount);
   assert.equal(state.startCount, 0);
   await actions.start(null);
@@ -574,7 +574,7 @@ test("launches the 1M context on Strata and blocks an incompatible engine before
   assert.equal(actions.status().phase, "ready");
 });
 
-test("keeps the fixed Seppia profile separate and waits for active DFlash2 at 200K", async t => {
+test("keeps the Seppia profile separate and waits for active DFlash2 at 200K", async t => {
   const { actions, tick, memory } = await fixture(t);
   const previous = { ...options, context: 1048576 };
   await actions.generation(previous);
@@ -606,7 +606,43 @@ test("keeps the fixed Seppia profile separate and waits for active DFlash2 at 20
   await tick();
   assert.equal(actions.status().ready, true);
   assert.equal(actions.status().engine, "seppia-dflash2");
+
+  state.active = 1;
+  const commands = state.commands.length;
+  for (const context of [1048576, 409600]) {
+    const pending = await actions.set_context(context);
+    assert.equal(pending.nextContext, context);
+    assert.equal(pending.active, 1);
+    assert.deepEqual(pending.generation, expected);
+    assert.deepEqual(state.generation, expected);
+    assert.deepEqual(memory.get("managed-rental").generation, expected);
+    assert.equal(memory.get("seppia-context"), context);
+  }
+  assert.equal(state.commands.length, commands);
+  assert.deepEqual(state.releases, []);
 });
+
+for (const context of [409600, 1048576]) {
+  test(`starts and verifies Seppia with the selected ${context} context`, async t => {
+    const { actions, tick, memory } = await fixture(t);
+    await actions.set_engine("seppia-dflash2");
+    const selected = await actions.set_context(context);
+    assert.equal(selected.generation.context, context);
+    assert.equal(selected.message, null);
+    await actions.start(null);
+    await tick();
+    assert.equal(memory.get("managed-rental").generation.context, context);
+    assert.ok(state.commands.some(call => call[0] === "/usr/bin/python3"
+      && call.includes(String(context)) && call.includes("seppia-dflash2")));
+    assert.ok(state.commands.some(call => call.at(-1) === `bash /workspace/qwen4-seppia-dflash2/start-cloud.sh 8098 ${context} dflash2`));
+    state.drafter = "dflash2";
+    await tick();
+    assert.equal(actions.status().ready, false);
+    state.healthContext = context;
+    await tick();
+    assert.equal(actions.status().ready, true);
+  });
+}
 
 test("quotes and starts the chosen GPU, then stops a mismatched instance before setup", async t => {
   const { actions, tick, memory } = await fixture(t);

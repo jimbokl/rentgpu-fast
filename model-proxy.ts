@@ -2,6 +2,7 @@ import { createServer, request, type ClientRequest } from "node:http";
 import { pipeline } from "node:stream";
 import { applyGeneration, defaultGeneration, seppiaDflashProfile, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
+import { recoverToolLoop } from "./tool-loop.ts";
 
 export const modelPort = 18098;
 export const tunnelPort = 18198;
@@ -30,7 +31,7 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
     const seppia = url.startsWith(`${seppiaPrefix}/`);
     if (seppia && activeProfile !== seppiaDflashProfile) {
       outgoing.writeHead(409, { "Content-Type": "application/json" });
-      outgoing.end(JSON.stringify({ error: { message: "Запустите профиль Seppia · DFlash2 · 200K в RentGPU Fast." } }));
+      outgoing.end(JSON.stringify({ error: { message: "Запустите профиль Seppia · DFlash2 в RentGPU Fast." } }));
       return;
     }
     const path = seppia ? url.slice(seppiaPrefix.length) : url;
@@ -75,7 +76,10 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
         return;
       }
       body = Buffer.concat(chunks, bytes);
-      try { body = Buffer.from(JSON.stringify(applyGeneration(JSON.parse(body.toString()), options))); }
+      try {
+        const request = applyGeneration(JSON.parse(body.toString()), options);
+        body = Buffer.from(JSON.stringify(activeProfile === "strata" ? request : recoverToolLoop(request)));
+      }
       catch { /* Let the model server handle a malformed payload. */ }
       delete headers["transfer-encoding"];
       headers["content-length"] = String(body.length);

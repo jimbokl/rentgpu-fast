@@ -16,7 +16,7 @@ def write_config(path, value):
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800, 1048576))
+parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800, 409600, 1048576))
 parser.add_argument("--max-tokens", type=int)
 parser.add_argument("--profile", choices=("seppia-dflash2",))
 args = parser.parse_args()
@@ -24,8 +24,9 @@ if (args.context is None) != (args.max_tokens is None):
     parser.error("--context and --max-tokens must be set together")
 if args.max_tokens is not None and not 128 <= args.max_tokens < min(args.context, 32769):
     parser.error("max tokens must be in [128, 32768] and smaller than context")
-if args.profile == "seppia-dflash2" and args.context != 204800:
-    parser.error("Seppia DFlash2 requires a context of 204800")
+seppia_windows = {204800: "200K", 409600: "400K", 1048576: "1M"}
+if args.profile == "seppia-dflash2" and args.context not in seppia_windows:
+    parser.error("Seppia DFlash2 requires a context of 204800, 409600 or 1048576")
 
 agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi" / "agent"))
 agent_dir.mkdir(parents=True, exist_ok=True)
@@ -69,9 +70,12 @@ if args.context is not None:
             changed = True
     if args.profile == "seppia-dflash2":
         model = next((entry for entry in providers[seppia_provider].get("models", []) if entry.get("id") == model_id), None)
-        if model is not None and model.get("maxTokens") != args.max_tokens:
-            model["maxTokens"] = args.max_tokens
-            changed = True
+        if model is not None:
+            window = seppia_windows[args.context]
+            desired = dict(name=f"Qwen4 35B · Seppia DFlash2 · {window}", contextWindow=args.context, maxTokens=args.max_tokens)
+            if any(model.get(key) != value for key, value in desired.items()):
+                model.update(desired)
+                changed = True
 
 if changed:
     write_config(config_path, config)

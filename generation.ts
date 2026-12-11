@@ -7,9 +7,10 @@ export type EngineProfile = z.infer<typeof engineSchema>;
 export const engineLabels: Record<EngineProfile, string> = {
   strata: "Strata · Wide‑64",
   seppia: "Seppia · эксперимент",
-  [seppiaDflashProfile]: "Seppia · DFlash2 · 200K",
+  [seppiaDflashProfile]: "Seppia · DFlash2",
 };
-export const contextWindows = [32768, 65536, 131072, 204800, longStrataContext] as const;
+export const contextWindows = [32768, 65536, 131072, 204800, 409600, longStrataContext] as const;
+export const seppiaContextSchema = z.literal([204800, 409600, longStrataContext]);
 export const generationSchema = z.object({
   context: z.literal(contextWindows),
   maxOutput: z.number().int().min(128).max(32768),
@@ -20,17 +21,17 @@ export type Generation = z.infer<typeof generationSchema>;
 export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
 
 export function supportsContext(engine: EngineProfile, context: Generation["context"]) {
-  if (engine === seppiaDflashProfile) return context === defaultGeneration.context;
-  return engine === "strata" || context !== longStrataContext;
+  if (engine === seppiaDflashProfile) return seppiaContextSchema.safeParse(context).success;
+  return engine === "strata" || context <= defaultGeneration.context;
 }
 
 export function withContext(options: Generation, context: Generation["context"]): Generation {
   return { ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput };
 }
 
-export function profileGeneration(engine: EngineProfile, options: Generation): Generation {
+export function profileGeneration(engine: EngineProfile, options: Generation, seppiaContext: z.infer<typeof seppiaContextSchema>): Generation {
   return engine === seppiaDflashProfile
-    ? { ...withContext(options, defaultGeneration.context), dflash: true }
+    ? { ...withContext(options, seppiaContext), dflash: true }
     : options;
 }
 

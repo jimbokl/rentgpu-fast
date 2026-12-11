@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { contextWindows, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
+import { contextWindows, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
@@ -44,6 +44,7 @@ const meterKey = "rental-meter";
 const receiptsKey = "rental-receipts";
 const maxReceipts = 50;
 const optionsKey = "generation-options";
+const seppiaContextKey = "seppia-context";
 const engineKey = "engine-profile";
 const gpuModelKey = "gpu-model";
 const providerKey = "rental-provider";
@@ -128,7 +129,7 @@ const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), selectedEngine: engineSchema, canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
-  generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
+  generation: generationSchema, nextContext: z.literal(contextWindows), inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   downloadMbps: z.number().positive().nullable(), downloadEtaSeconds: z.number().int().nonnegative().nullable(),
@@ -270,8 +271,10 @@ export default async function plugin(bb: BbPluginApi) {
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
+  let seppiaContext = seppiaContextSchema.safeParse(await bb.storage.kv.get(seppiaContextKey)).data ?? 204800;
   let selectedEngine = engineSchema.safeParse(await bb.storage.kv.get(engineKey)).data ?? "strata";
-  const selectedGeneration = () => profileGeneration(selectedEngine, generation);
+  const generationFor = (engine: EngineProfile, options: Generation) => profileGeneration(engine, options, seppiaContext);
+  const selectedGeneration = () => generationFor(selectedEngine, generation);
   const engineFor = (options: StartOptions | null) => options?.engine ?? (options?.benchmark ? "strata" : selectedEngine);
   let selectedGpu = gpuModelSchema.safeParse(await bb.storage.kv.get(gpuModelKey)).data ?? defaultGpu;
   let selectedProvider = providerSchema.safeParse(await bb.storage.kv.get(providerKey)).data ?? defaultProvider;
@@ -487,7 +490,8 @@ export default async function plugin(bb: BbPluginApi) {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
       engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
-      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), inference: proxy.inference(), gpu: gpuMetrics,
+      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context,
+      inference: proxy.inference(), gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
       download: download ? download.bytes / weightsBytes : null,
@@ -817,7 +821,7 @@ export default async function plugin(bb: BbPluginApi) {
     const gpuModel = selectedGpu;
     const usdRub = currentPlan.usdRub ?? defaultUsdRub;
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const model = profileGeneration(selectedEngine, { ...generation, dflash: options?.dflash ?? generation.dflash });
+    const model = generationFor(selectedEngine, { ...generation, dflash: options?.dflash ?? generation.dflash });
     const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
     const billedHours = (currentPlan.workMinutes + currentPlan.setupMinutes) / 60;
     const quotes = await Promise.all(providerSchema.options.map(async provider => {
@@ -841,8 +845,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (providerId() === "vast" && isolated.hasLease()) throw new Error("Сначала завершите отдельный стенд Vast.ai.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = engineFor(options);
-    model = profileGeneration(engine, model);
-    if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
+    model = generationFor(engine, model);
+    if (!supportsContext(engine, model.context)) throw new Error("Для окна больше 200K выберите Strata или Seppia · DFlash2.");
     if (!supportsGpu(engine, gpu)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
     const hardware = gpuProfiles[gpu];
     const config = engineFiles[engine];
@@ -891,7 +895,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function start(options: StartOptions | null, excludedOffer?: number, model = generation, gpu = selectedGpu) {
     if (rental || legacyId) return readStatus();
-    model = profileGeneration(engineFor(options), model);
+    model = generationFor(engineFor(options), model);
     const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model, gpu, excludedOffer);
     if (preview.problem) throw new Error(preview.problem);
     const benchmark = options?.benchmark;
@@ -946,7 +950,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function saveGeneration(value: Generation) {
     if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
     if (selectedEngine === seppiaDflashProfile) value = { ...withContext(value, generation.context), dflash: generation.dflash };
-    const model = profileGeneration(selectedEngine, value);
+    const model = generationFor(selectedEngine, value);
     await syncPi(model, selectedEngine);
     await bb.storage.kv.set(optionsKey, value);
     generation = value;
@@ -999,7 +1003,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     set_engine: engine => safely(async () => {
       if (rental || legacyId) throw new Error("Выбрать профиль можно между арендами.");
-      const model = profileGeneration(engine, generation);
+      const model = generationFor(engine, generation);
       await syncPi(model, engine);
       await bb.storage.kv.set(engineKey, engine);
       selectedEngine = engine;
@@ -1012,7 +1016,17 @@ export default async function plugin(bb: BbPluginApi) {
       plan = value;
       message = null;
     }),
-    set_context: context => safely(() => saveGeneration(withContext(generation, context))),
+    set_context: context => safely(async () => {
+      if (selectedEngine !== seppiaDflashProfile) return saveGeneration(withContext(generation, context));
+      const next = seppiaContextSchema.safeParse(context);
+      if (!next.success) throw new Error("Для Seppia · DFlash2 доступны окна 200K, 400K и 1M.");
+      const model = profileGeneration(selectedEngine, generation, next.data);
+      if (!rental && !legacyId) await syncPi(model, selectedEngine);
+      await bb.storage.kv.set(seppiaContextKey, next.data);
+      seppiaContext = next.data;
+      if (!rental && !legacyId) proxy.setGeneration(model);
+      message = null;
+    }),
     generation: value => safely(() => saveGeneration(value)),
     compare_providers: compareProviders,
     preflight: options => exclusive(async () => {
@@ -1045,8 +1059,8 @@ export default async function plugin(bb: BbPluginApi) {
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
       if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");
-      const model = profileGeneration(engine, generation);
-      if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
+      const model = generationFor(engine, generation);
+      if (!supportsContext(engine, model.context)) throw new Error("Для окна больше 200K выберите Strata или Seppia · DFlash2.");
       const current = await api().get(id);
       const created = Date.parse(current.created_at ?? "");
       const gpu = gpuModelSchema.safeParse(current.gpu);

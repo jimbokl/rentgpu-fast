@@ -106,6 +106,55 @@ test("routes the dedicated Pi endpoint only while the matching profile is ready"
   assert.equal(proxy.inference().requests, 1);
 });
 
+test("continues after unchanged Seppia tool results and asks for a useful handoff only if the loop persists", async t => {
+  const received = [];
+  const upstream = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    received.push(JSON.parse(text));
+    res.end("{}");
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const base = `http://127.0.0.1:${await proxy.listen()}/v1/chat/completions`;
+  proxy.allow(true, "seppia-dflash2");
+  const tools = [{ type: "function", function: { name: "bash" } }];
+  const history = (rounds, commandNames = ["status"]) => [
+    { role: "user", content: "Finish the build." },
+    ...Array.from({ length: rounds }, (_, round) => {
+      const calls = commandNames.map((command, index) => ({
+        id: `call_${round}_${index}`, type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) },
+      }));
+      return [{ role: "assistant", tool_calls: calls }, ...calls.map(call => ({
+        role: "tool", tool_call_id: call.id, content: "Running",
+      }))];
+    }).flat(),
+  ];
+  const ask = async (messages, tool_choice = "auto") => {
+    const response = await fetch(base, { method: "POST", body: JSON.stringify({ messages, tools, tool_choice }) });
+    assert.equal(response.status, 200);
+    await response.text();
+    return received.at(-1);
+  };
+  const stalled = history(4, ["status", "logs"]);
+  const continuation = await ask(stalled);
+  assert.equal(continuation.tool_choice, "auto");
+  assert.deepEqual(continuation.tools, tools);
+  assert.deepEqual(continuation.messages.slice(0, -1), stalled.slice(0, -1));
+  assert.equal(continuation.messages.at(-1).tool_call_id, stalled.at(-1).tool_call_id);
+  assert.match(continuation.messages.at(-1).content, /^Running[\s\S]*Continue the original task/);
+  const progress = history(4);
+  progress.at(-1).content = "Finished";
+  assert.deepEqual((await ask(progress)).messages, progress);
+  assert.deepEqual((await ask(stalled, "required")).messages, stalled);
+  assert.deepEqual((await ask(history(1, ["status", "status", "status", "status"]))).messages,
+    history(1, ["status", "status", "status", "status"]));
+  const persistent = await ask(history(8));
+  assert.equal(persistent.tool_choice, "none");
+  assert.match(persistent.messages.at(-1).content, /Report what you completed/);
+});
+
 test("parses split UTF-8 SSE events and tracks GPU energy only between observed samples", () => {
   const reader = usageReader(true);
   const encoded = Buffer.from('data: {"error":{"message":"сбой"}}\r\n\r\ndata: {"usage":\r\ndata: {"prompt_tokens":24,"completion_tokens":8}}\r\n\r\n');

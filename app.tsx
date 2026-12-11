@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { contextWindows, engineLabels, engineSchema, longStrataContext, profileGeneration, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
+import { contextWindows, engineLabels, engineSchema, longStrataContext, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
@@ -29,7 +29,7 @@ const currencyFormats = {
 const vastChargeFormat = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "USD", maximumFractionDigits: 3 });
 const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
-const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K", [longStrataContext]: "1M" };
+const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K", 409600: "400K", [longStrataContext]: "1M" };
 function countdown(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -128,7 +128,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const engine = status?.engine ?? status?.selectedEngine ?? "strata";
   const fixedProfile = engine === seppiaDflashProfile;
   const options = status && (draft && status.phase === "off"
-    ? profileGeneration(engine, withContext(draft, status.generation.context)) : status.generation);
+    ? withContext(draft, status.generation.context) : status.generation);
   const plan = draftPlan ?? status?.plan;
   function clearQuotes() {
     setPreflight(null);
@@ -277,8 +277,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           </option>)}
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
-      {status.phase === "off" && <div className="rentgpu-hardware">
-      <label className="rentgpu-field">Видеокарта
+      {(status.phase === "off" || status.selectedEngine === seppiaDflashProfile) && <div className="rentgpu-hardware">
+      {status.phase === "off" && <label className="rentgpu-field">Видеокарта
         <span className="rentgpu-select"><select className={control} value={status.gpuModel} disabled={Boolean(busy)} onChange={event => {
           const gpu = gpuModelSchema.safeParse(event.target.value);
           if (gpu.success && gpu.data !== status.gpuModel) void act("set_gpu", gpu.data);
@@ -289,14 +289,14 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
             </option>
           ))}
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
-      </label>
-      <label className="rentgpu-field">Контекстное окно
-        <span className="rentgpu-select"><select className={control} value={status.generation.context} disabled={fixedProfile || Boolean(busy)} onChange={event => {
+      </label>}
+      <label className="rentgpu-field">{status.phase === "off" ? "Контекстное окно" : "Контекст следующего запуска"}
+        <span className="rentgpu-select"><select className={control} value={status.nextContext} disabled={Boolean(busy)} onChange={event => {
           const context = contextWindows.find(limit => String(limit) === event.target.value);
-          if (context !== undefined && context !== status.generation.context) void act("set_context", context);
+          if (context !== undefined && context !== status.nextContext) void act("set_context", context);
         }}>
           {contextWindows.map(limit => (
-            <option key={limit} value={limit} disabled={!supportsContext(status.engine ?? engine, limit)}>
+            <option key={limit} value={limit} disabled={!supportsContext(status.selectedEngine, limit)}>
               {contextLabels[limit]} · {tokens.format(limit)} токенов
             </option>
           ))}
@@ -305,7 +305,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </div>}
     </div>}
     {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
-    {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна 1M выберите Strata. Профиль Seppia поддерживает окна до 200K.</p>}
+    {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна больше 200K выберите Strata или Seppia · DFlash2.</p>}
     {status?.phase === "off" && plan && (
       <details className="mt-4 rounded-md border border-border p-3 text-sm">
         <summary className="cursor-pointer font-medium">План спринтов · {durationLabel(plan.workMinutes)} × {tokens.format(plan.sessionsPerWeek)} в неделю</summary>
