@@ -1,0 +1,234 @@
+diff --git a/src/serve/tool_loop.cpp b/src/serve/tool_loop.cpp
+index f39f340..6033dd5 100644
+--- a/src/serve/tool_loop.cpp
++++ b/src/serve/tool_loop.cpp
+@@ -2,7 +2,6 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
+-#include <functional>
+ #include <iterator>
+ #include <span>
+ #include <optional>
+@@ -86,42 +85,27 @@ bool repeats(std::span<const Step> steps, std::size_t period) {
+     if (steps.size() < period * k_stop_repetitions) return false;
+     const auto offset = steps.size() - period * k_stop_repetitions;
+     for (std::size_t i = offset + period; i < steps.size(); ++i) {
+-        if (steps[i].fingerprint != steps[i - period].fingerprint) return false;
++        const auto& current = steps[i];
++        const auto& previous = steps[i - period];
++        if (current.assistant == previous.assistant || current.fingerprint != previous.fingerprint) return false;
+     }
+     return true;
+ }
+ 
+-Json compact_messages(const Json& messages, std::size_t turn, const std::vector<Step>& active) {
+-    std::vector<bool> remove(messages.size());
+-    std::vector<std::vector<std::size_t>> remove_calls(messages.size());
+-    const auto prior = collect_steps(messages, 0, turn);
+-    for (const auto& step : prior) {
+-        remove[step.result] = true;
+-        remove_calls[step.assistant].push_back(step.call);
+-    }
+-    std::unordered_set<std::string_view> seen;
+-    for (auto it = active.rbegin(); it != active.rend(); ++it) {
+-        if (!seen.insert(it->fingerprint).second) {
+-            remove[it->result] = true;
+-            remove_calls[it->assistant].push_back(it->call);
+-        }
+-    }
+-
++Json compact_messages(const Json& messages, const Step& duplicate) {
+     auto filtered = Json::array();
+     for (std::size_t i = 0; i < messages.size(); ++i) {
+-        if (remove[i]) continue;
+-        if (remove_calls[i].empty()) {
++        if (i == duplicate.result) continue;
++        if (i != duplicate.assistant) {
+             filtered.push_back(messages[i]);
+             continue;
+         }
+-        auto rejected = remove_calls[i];
+-        std::sort(rejected.begin(), rejected.end(), std::greater<>());
+         auto message = messages[i];
+         auto& calls = message["tool_calls"];
+-        for (auto index : rejected) calls.erase(calls.begin() + static_cast<Json::difference_type>(index));
++        calls.erase(calls.begin() + static_cast<Json::difference_type>(duplicate.call));
+         if (calls.empty()) {
+             const auto* content = member(message, "content");
+-            if (i >= turn || !content || content->is_null() || content->empty() ||
++            if (!content || content->is_null() || content->empty() ||
+                 (content->is_string() && content->get_ref<const std::string&>().empty())) continue;
+             message.erase("tool_calls");
+         }
+@@ -156,12 +140,12 @@ ToolLoopDecision inspect_tool_loop(const Json& request) {
+     if (repeats(tail, 1) || repeats(tail, 2)) return {ToolLoopAction::stop, {}};
+     constexpr std::size_t k_recent_steps = 4;
+     const auto recent = tail.last(std::min(tail.size(), k_recent_steps));
+-    const auto current = recent.end() - 1;
+-    const bool repeated = std::any_of(recent.begin(), current, [&](const Step& item) {
+-        return item.fingerprint == current->fingerprint;
++    const auto& current = recent.back();
++    const auto duplicate = std::find_if(recent.rbegin() + 1, recent.rend(), [&](const Step& item) {
++        return item.assistant != current.assistant && item.fingerprint == current.fingerprint;
+     });
+-    if (!repeated) return {};
+-    return {ToolLoopAction::replan, compact_messages(*messages, turn, steps)};
++    if (duplicate == recent.rend()) return {};
++    return {ToolLoopAction::replan, compact_messages(*messages, *duplicate)};
+ }
+ 
+ }  // namespace seppia::serve
+diff --git a/src/text/chat.cpp b/src/text/chat.cpp
+index cbb67fe..d973b80 100644
+--- a/src/text/chat.cpp
++++ b/src/text/chat.cpp
+@@ -930,9 +930,17 @@ void StreamParser::route_text(std::string_view text, std::vector<Delta>& out) {
+     }
+ }
+ 
+-std::string StreamParser::Trim::push(std::string_view text) {
++std::string StreamParser::Trim::push(std::string_view text, bool preserve_indent) {
+     if (!started) {
+-        text = py_lstrip(text);
++        const auto body = py_lstrip(text);
++        if (preserve_indent) {
++            // Skip leading blank lines, keeping the indentation of the answer.
++            const auto prefix = text.substr(0, text.size() - body.size());
++            const auto newline = prefix.find_last_of("\r\n");
++            if (newline != std::string_view::npos) hold.clear();
++            hold.append(newline == std::string_view::npos ? prefix : prefix.substr(newline + 1));
++        }
++        text = body;
+         if (text.empty()) return {};
+         started = true;
+     }
+@@ -963,7 +971,7 @@ void StreamParser::emit_content(std::string_view text, std::vector<Delta>& out)
+     if (text.empty()) return;
+     std::string trimmed;
+     if (fmt_->is_chatml) {
+-        trimmed = trim_content_.push(text);
++        trimmed = trim_content_.push(text, true);
+         text = trimmed;
+         if (text.empty()) return;
+     }
+diff --git a/src/text/chat.h b/src/text/chat.h
+index 4c66b03..daf87d8 100644
+--- a/src/text/chat.h
++++ b/src/text/chat.h
+@@ -145,7 +145,7 @@ class StreamParser {
+     struct Trim {
+         bool started = false;
+         std::string hold;
+-        std::string push(std::string_view text);
++        std::string push(std::string_view text, bool preserve_indent = false);
+     };
+ 
+     StreamParser(std::shared_ptr<const detail::FormatData> fmt, StreamOptions options);
+diff --git a/tests/cpu/serve_stats_http.cpp b/tests/cpu/serve_stats_http.cpp
+index 508e3e9..321ef82 100644
+--- a/tests/cpu/serve_stats_http.cpp
++++ b/tests/cpu/serve_stats_http.cpp
+@@ -671,6 +671,22 @@ void test_qwen_tool_calls_http() {
+             const auto first = rendered.find("/home");
+             SEPPIA_TEST_CHECK(first != std::string::npos);
+             SEPPIA_TEST_CHECK(rendered.find("/home", first + 1) == std::string::npos);
++
++            Json earlier = request["messages"];
++            earlier[0]["content"] = "Read the configuration first";
++            earlier[1]["tool_calls"][0]["id"] = "call_earlier";
++            earlier[2]["tool_call_id"] = "call_earlier";
++            earlier[2]["content"] = "CONFIG_MARKER_781";
++            Json next_turn = repeating;
++            earlier.insert(earlier.end(), history.begin(), history.end());
++            next_turn["messages"] = std::move(earlier);
++            next_turn["stream"] = false;
++            const auto response = cli.Post("/v1/chat/completions", next_turn.dump(), "application/json");
++            SEPPIA_TEST_CHECK(response != nullptr && response->status == 200);
++            SEPPIA_TEST_CHECK(rendered.find("CONFIG_MARKER_781") != std::string::npos);
++            const auto latest = rendered.find("/home");
++            SEPPIA_TEST_CHECK(latest != std::string::npos);
++            SEPPIA_TEST_CHECK(rendered.find("/home", latest + 1) == std::string::npos);
+         }
+     }
+ 
+diff --git a/tests/cpu/text_stream.cpp b/tests/cpu/text_stream.cpp
+index 843ced0..152e614 100644
+--- a/tests/cpu/text_stream.cpp
++++ b/tests/cpu/text_stream.cpp
+@@ -530,6 +530,18 @@ void test_qwen_text(const ChatFormat& fmt) {
+     const Completion bare = fmt.parse(special_ids(fmt, "plain<|im_end|>"));
+     SEPPIA_TEST_EQ(bare.content, "plain");
+ 
++    const auto indented_ids = special_ids(fmt, "\n  \n\t  return value;\n<|im_end|>");
++    const QwenRun indented = run_qwen(fmt, indented_ids, false);
++    SEPPIA_TEST_EQ(indented.result.content, "\t  return value;");
++    std::string streamed_indent;
++    for (const Delta& delta : indented.deltas) streamed_indent += delta.content;
++    SEPPIA_TEST_EQ(streamed_indent, indented.result.content);
++    SEPPIA_TEST_EQ(fmt.parse(indented_ids).content, "\t  return value;");
++    const QwenRun indented_after_thinking =
++        run_qwen(fmt, special_ids(fmt, "\n  plan\n</think>\n\n    return value;\n<|im_end|>"), true);
++    SEPPIA_TEST_EQ(indented_after_thinking.result.reasoning_content, "plan");
++    SEPPIA_TEST_EQ(indented_after_thinking.result.content, "    return value;");
++
+     StreamOptions stop_opts;
+     stop_opts.stop = {"STOP"};
+     const QwenRun stopped = run_qwen(fmt, literal_ids(fmt, "abc STOP <tool_call>\n<function=read>\n</function>"), false,
+diff --git a/tests/cpu/tool_loop.cpp b/tests/cpu/tool_loop.cpp
+index 8165f24..50677a9 100644
+--- a/tests/cpu/tool_loop.cpp
++++ b/tests/cpu/tool_loop.cpp
+@@ -30,12 +30,12 @@ int main() {
+     pair(normal, 2, R"({"y":2,"x":1})", "");
+     const auto plan = inspect_tool_loop(normal);
+     SEPPIA_TEST_CHECK(plan.action == ToolLoopAction::replan);
+-    SEPPIA_TEST_CHECK(plan.messages.size() == 5);
+-    SEPPIA_TEST_CHECK(plan.messages[0]["content"] == "Rules");
+-    SEPPIA_TEST_CHECK(plan.messages[1]["content"] == "Old task");
+-    SEPPIA_TEST_CHECK(plan.messages[2]["content"] == "New task");
+-    SEPPIA_TEST_CHECK(plan.messages[3]["tool_calls"][0]["id"] == "2");
+-    SEPPIA_TEST_CHECK(plan.messages[4]["tool_call_id"] == "2");
++    SEPPIA_TEST_CHECK(plan.messages.size() == 7);
++    for (std::size_t i = 0; i < 5; ++i) {
++        SEPPIA_TEST_CHECK(plan.messages[i] == normal["messages"][i]);
++    }
++    SEPPIA_TEST_CHECK(plan.messages[5]["tool_calls"][0]["id"] == "2");
++    SEPPIA_TEST_CHECK(plan.messages[6]["tool_call_id"] == "2");
+     SEPPIA_TEST_CHECK(normal["messages"].size() == 9);
+     pair(normal, 3, R"({"x":1,"y":2})", "");
+     SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::replan);
+@@ -57,4 +57,33 @@ int main() {
+     SEPPIA_TEST_CHECK(inspect_tool_loop(useful).action == ToolLoopAction::none);
+     useful["messages"].push_back({{"role", "assistant"}, {"content", "Done"}});
+     SEPPIA_TEST_CHECK(inspect_tool_loop(useful).action == ToolLoopAction::none);
++
++    Json separated = request();
++    pair(separated, 1, R"({"x":1})", "cached");
++    pair(separated, 2, R"({"x":2})", "useful result");
++    pair(separated, 3, R"({"x":1})", "cached");
++    separated["messages"][6]["content"] = "Keep this finding.";
++    pair(separated, 4, R"({"x":1})", "cached");
++    const auto tail = inspect_tool_loop(separated);
++    SEPPIA_TEST_CHECK(tail.action == ToolLoopAction::replan);
++    SEPPIA_TEST_CHECK(tail.messages.size() == 9);
++    for (std::size_t i = 0; i < 6; ++i) {
++        SEPPIA_TEST_CHECK(tail.messages[i] == separated["messages"][i]);
++    }
++    SEPPIA_TEST_CHECK(tail.messages[6] == Json({{"role", "assistant"}, {"content", "Keep this finding."}}));
++    SEPPIA_TEST_CHECK(tail.messages[7] == separated["messages"][8]);
++    SEPPIA_TEST_CHECK(tail.messages[8] == separated["messages"][9]);
++
++    Json batched = request();
++    Json calls = Json::array();
++    Json results = Json::array();
++    for (int i = 0; i < 4; ++i) {
++        Json single = request();
++        pair(single, i, R"({"x":1})", "cached");
++        calls.push_back(single["messages"][2]["tool_calls"][0]);
++        results.push_back(single["messages"][3]);
++    }
++    batched["messages"].push_back({{"role", "assistant"}, {"tool_calls", calls}});
++    for (const auto& result : results) batched["messages"].push_back(result);
++    SEPPIA_TEST_CHECK(inspect_tool_loop(batched).action == ToolLoopAction::none);
+ }
