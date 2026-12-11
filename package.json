@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-tera-qwen-slot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "test": "node --experimental-test-module-mocks --test tests/*.test.mjs"

@@ -33,7 +33,7 @@ const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, 
 async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
-    offers: [{ ...offer }], balance: 100, requests: [] };
+    offers: [{ ...offer }], balance: 100, accountStatus: 200, requests: [] };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -56,7 +56,7 @@ async function fixture(t) {
     assert.equal(url.origin, "https://teraferma.io");
     state.requests.push([init?.method ?? "GET", url.pathname]);
     switch (url.pathname) {
-      case "/api/account": return Response.json({ verified: true, ssh_key_set: true, balance_rub: state.balance });
+      case "/api/account": return Response.json({ verified: true, ssh_key_set: true, balance_rub: state.balance }, { status: state.accountStatus });
       case "/api/offers": return Response.json({ offers: state.offers });
       case "/api/instances":
         if (init?.method !== "POST") return Response.json({ instances: state.created ? [instance()] : [] });
@@ -91,6 +91,7 @@ async function fixture(t) {
 
 test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
   const { actions, memory } = await fixture(t);
+  state.requests.length = 0;
   state.balance = 62;
   state.offers.push({ ...offer, id: 72, price: 10, traffic_rub: null }, { ...offer, id: 73, price: 10, disk_rub: null });
   const estimate = await actions.preflight(null);
@@ -114,6 +115,31 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   await actions.start(null);
   assert.equal(state.startCount, 1);
   assert.equal(memory.get("managed-rental").offerId, updated.offer.id);
+});
+
+test("refreshes the account balance while the server is off and keeps the last amount after a transient failure", async t => {
+  const { actions, tick } = await fixture(t);
+  assert.equal(actions.status().balanceRub, 100);
+  const checkedAt = actions.status().balanceCheckedAt;
+  state.balance = 88.52;
+  await tick(29_999);
+  assert.equal(actions.status().balanceCheckedAt, checkedAt);
+  await tick(1000);
+  assert.equal(actions.status().balanceRub, 88.52);
+  const lastGoodCheck = state.now;
+  state.now += 4000;
+  state.accountStatus = 503;
+  const stale = await actions.refresh_balance();
+  assert.equal(stale.balanceRub, 88.52);
+  assert.equal(stale.balanceUnavailable, true);
+  assert.equal(stale.balanceCheckedAt, lastGoodCheck);
+  state.accountStatus = 200;
+  state.balance = 0;
+  const fresh = await actions.refresh_balance();
+  assert.equal(fresh.balanceRub, 0);
+  assert.equal(fresh.balanceUnavailable, false);
+  assert.equal(fresh.phase, "off");
+  assert.ok(state.requests.every(([method, path]) => method === "GET" && path === "/api/account"));
 });
 
 test("uses the selected window to launch and verify the engine, retries an unconfirmed stop", async t => {
@@ -147,9 +173,11 @@ test("uses the selected window to launch and verify the engine, retries an uncon
   assert.deepEqual(state.releases, [{ id: 33, save: false }, { id: 33, save: false }]);
   state.providerStatus = "stopped";
   state.providerBilling = false;
+  state.balance = 93;
   await tick();
   assert.equal(actions.status().phase, "off");
   assert.equal(actions.status().costRub, 5);
+  assert.equal(actions.status().balanceRub, 93);
   assert.equal(memory.get("managed-rental"), null);
 });
 

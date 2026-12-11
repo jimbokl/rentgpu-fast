@@ -16,6 +16,8 @@ const descriptions: Record<Status["phase"], string> = {
   stopping: "Тераферма сохраняет папку и останавливает сервер",
 };
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const balanceMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
+const clockTime = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
 const contexts = [[32768, "32K"], [65536, "64K"], [131072, "128K"], [204800, "200K"]] as const;
 const contextLabel = (value: number) => contexts.find(([limit]) => value === limit)?.[1] ?? tokens.format(value);
@@ -45,7 +47,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "preflight" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "preflight" | "refresh_balance" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
@@ -68,6 +70,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       }
       if (action === "generation") return;
       const next = action === "configure" ? await rpc.call("configure", secret.trim())
+        : action === "refresh_balance" ? await rpc.call("refresh_balance")
         : action === "auto_stop" ? await rpc.call("auto_stop", status?.idleDisabled === true)
         : action === "start" ? await rpc.call("start", { rebuild: true, engine })
         : await rpc.call("stop");
@@ -85,10 +88,22 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const inference = status?.inference;
   const gpu = status?.gpu;
   const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
+  const balanceTime = status?.balanceCheckedAt == null ? null : clockTime.format(status.balanceCheckedAt);
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Тераферма останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
   return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
     <p role="status" className="mt-2 flex items-center gap-2 text-sm"><span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${status?.ready ? "bg-emerald-500" : status?.phase && status.phase !== "off" ? "bg-amber-500" : "bg-muted-foreground"}`} />{headline}</p>
+    {status?.configured && !status.invalidToken && <section aria-label="Баланс Терафермы" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
+      <dl>
+        <dt className="text-sm text-muted-foreground">Баланс Терафермы</dt>
+        <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceRub == null ? "—" : balanceMoney.format(status.balanceRub)}</dd>
+        <dd className="mt-1 text-xs text-muted-foreground" aria-live="polite">
+          {status.balanceUnavailable ? balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"
+            : balanceTime ? `Обновлено в ${balanceTime}` : "Проверяем остаток…"}
+        </dd>
+      </dl>
+      <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>
+    </section>}
     {status?.phase === "off" && status.canUseStrata && <label className="mt-3 flex items-center gap-2 text-sm">Движок
       <select className="rounded-md border border-border bg-background px-2 py-1" value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
         <option value="strata">Strata · 200K</option>

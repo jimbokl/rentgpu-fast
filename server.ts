@@ -34,6 +34,7 @@ const weightsBytes = 30_881_001_760;
 const gigabytes = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const pendingWait = 90_000;
 const stopRetryDelay = 30_000;
+const balanceInterval = 30_000;
 const meterKey = "rental-meter";
 const optionsKey = "generation-options";
 const inspectSetup = (remoteDir: string) => `mkdir -p ${remoteDir}/logs
@@ -77,12 +78,14 @@ const statusSchema = z.object({
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
+  balanceRub: z.number().nullable(), balanceCheckedAt: z.number().nullable(), balanceUnavailable: z.boolean(),
   billingAt: z.number().nullable(), billing: z.boolean().nullable(), deadline: z.number().nullable(), idleAt: z.number().nullable(), idleDisabled: z.boolean(),
   message: z.string().nullable(), lastStop: z.enum(["manual", "idle"]).nullable(),
   dashboard: z.string(), tokenSettings: z.string(),
 });
 export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
+  refresh_balance: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(rebuildSchema), output: preflightSchema },
@@ -163,6 +166,10 @@ export default async function plugin(bb: BbPluginApi) {
   let hasBeenReady = false;
   let message: string | null = null;
   let invalidToken = false;
+  let balance: { rub: number; checkedAt: number } | null = null;
+  let balanceUnavailable = false;
+  let lastBalanceAttempt: number | null = null;
+  let accountRequest: ReturnType<ReturnType<typeof teraferma>["account"]> | null = null;
   let lastStop: "manual" | "idle" | null = null;
   let tunnelPortNumber: number | null = null;
   let healthFailures = 0;
@@ -208,6 +215,41 @@ export default async function plugin(bb: BbPluginApi) {
     if (!token || invalidToken) throw new Error("Добавьте действующий API-токен Терафермы.");
     return teraferma(token, abort.signal);
   };
+  function setToken(value: typeof token) {
+    if (token !== value) {
+      token = value;
+      accountRequest = null;
+      balance = null;
+      balanceUnavailable = false;
+      lastBalanceAttempt = null;
+    }
+    invalidToken = false;
+  }
+  function readAccount() {
+    if (accountRequest) return accountRequest;
+    const client = api();
+    lastBalanceAttempt = Date.now();
+    const request = client.account().then(account => {
+      if (accountRequest === request) {
+        balance = { rub: account.balance_rub, checkedAt: Date.now() };
+        balanceUnavailable = false;
+      }
+      return account;
+    }, error => {
+      if (accountRequest === request) {
+        if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
+        balanceUnavailable = true;
+      }
+      throw error;
+    }).finally(() => { if (accountRequest === request) accountRequest = null; });
+    accountRequest = request;
+    return request;
+  }
+  async function refreshBalance(force = false) {
+    if (!token || invalidToken || abort.signal.aborted) return;
+    if (!force && lastBalanceAttempt !== null && Date.now() - lastBalanceAttempt < balanceInterval) return;
+    await readAccount().catch(() => undefined);
+  }
   function handleError(error: unknown) {
     if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
     message = describe(error);
@@ -244,6 +286,7 @@ export default async function plugin(bb: BbPluginApi) {
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
       hourlyRub: displayedInstance?.price_rub_hour ?? null, costRub: displayedInstance?.cost_rub ?? null,
       trafficRub: displayedInstance?.traffic_rub ?? null,
+      balanceRub: invalidToken ? null : balance?.rub ?? null, balanceCheckedAt: invalidToken ? null : balance?.checkedAt ?? null, balanceUnavailable,
       billing: instance?.billing ?? null, billingAt, deadline: billingAt === null ? null : billingAt + hour,
       idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
       idleDisabled: rental?.idleDisabled === true,
@@ -446,6 +489,8 @@ export default async function plugin(bb: BbPluginApi) {
       setupFailure = null;
       proxy.reset();
       instance = null;
+      lastBalanceAttempt = null;
+      void refreshBalance();
       if (retryOffer !== undefined) {
         try {
           await start({ rebuild: true, minMbps, engine }, retryOffer, previousGeneration);
@@ -513,7 +558,7 @@ export default async function plugin(bb: BbPluginApi) {
     polling = true;
     void exclusive(reconcile).catch(handleError).finally(() => { polling = false; });
   };
-  settings.onChange(value => { token = value.apiToken; invalidToken = false; poll(); });
+  settings.onChange(value => { setToken(value.apiToken); void refreshBalance(); poll(); });
 
   async function prepareStart(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой Терафермы.");
@@ -524,7 +569,7 @@ export default async function plugin(bb: BbPluginApi) {
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
     const client = api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps), client.account()]);
+    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps), readAccount()]);
     if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
     if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
     const offers = catalog.filter(offer => offer.id !== excludedOffer);
@@ -590,12 +635,15 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.rpc.register(rpcContract, {
     status: readStatus,
+    refresh_balance: async () => { await refreshBalance(true); return readStatus(); },
     configure: value => safely(async () => {
       const account = await teraferma(value, abort.signal).account();
       if (!account.verified || !account.ssh_key_set) throw new Error("Подтвердите почту и добавьте SSH-ключ в настройках Терафермы.");
       await settings.experimental_set({ apiToken: value });
-      token = value;
-      invalidToken = false;
+      setToken(value);
+      balance = { rub: account.balance_rub, checkedAt: Date.now() };
+      balanceUnavailable = false;
+      lastBalanceAttempt = Date.now();
       message = null;
       poll();
     }),
@@ -657,6 +705,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         while (!signal.aborted) {
           poll();
+          void refreshBalance();
           await sleep(3500, undefined, { signal }).catch(() => undefined);
         }
       } finally {
