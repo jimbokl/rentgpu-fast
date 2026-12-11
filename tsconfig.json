@@ -4,6 +4,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "lib": [
       "ES2022",
@@ -22,6 +23,7 @@
   },
   "include": [
     "server.ts",
+    "host.ts",
     "app.tsx"
   ]
 }

@@ -14,9 +14,13 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your Teraferma account.
 2. Open **RentGPU Fast** in BB and save your Teraferma API token.
-3. Click **Запустить сервер и начать работать** to start a rental. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast · 200K** in Pi.
+3. In **Настройки модели**, choose a 32K, 64K, 128K or 200K context, output cap, default temperature and DFlash2 setting. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 4. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
 Each new instance downloads about 31.5 GB of model and draft weights. Transfer may be billed. The local API is `http://127.0.0.1:18098/v1` during a rental.
+
+To use **Microsoft Freehand · RentGPU Fast** instead of Pi, run `./install-freehand.sh` with `uv` installed and select the provider in a new BB chat. Freehand connects to the same loopback endpoint via ACP and runs commands with your account's permissions. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md)
+
+The panel shows decode speed, time to first token, API-reported input and output tokens, request counts, rental and transfer charges, and GPU power, utilization, temperature and VRAM. GPU energy is estimated over intervals with readings. [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/)
 
 Strata Wide‑64 is the default. Seppia is an experimental choice with a prebuilt CUDA 12.8 runtime, an API readiness check and protection against repeated tool calls. The benchmark measured 342.2 tokens/s across nine short requests and about 592 tokens/s on new code. Quality regressions in working prompts still need investigation before switching the default. [Benchmarks](benchmarks/README.md) · [Release](https://github.com/jimbokl/rentgpu-fast/releases/tag/v0.1.0)

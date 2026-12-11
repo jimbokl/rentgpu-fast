@@ -1,0 +1,33 @@
+import { z } from "zod";
+
+export const contextWindows = [32768, 65536, 131072, 204800] as const;
+export const generationSchema = z.object({
+  context: z.literal(contextWindows),
+  maxOutput: z.number().int().min(128).max(32768),
+  temperature: z.number().min(0).max(2).nullable(),
+  dflash: z.boolean(),
+}).refine(value => value.maxOutput < value.context, { path: ["maxOutput"], message: "Лимит ответа должен быть меньше контекстного окна." });
+export type Generation = z.infer<typeof generationSchema>;
+export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
+
+export function applyGeneration(body: unknown, options: Generation) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const updated = { ...body } as Record<string, unknown>;
+  if (updated.temperature == null && options.temperature !== null) updated.temperature = options.temperature;
+  if (updated.max_tokens == null && updated.max_completion_tokens == null) {
+    updated.max_tokens = options.maxOutput;
+  } else {
+    for (const field of ["max_tokens", "max_completion_tokens"]) {
+      const requested = updated[field];
+      if (typeof requested === "number" && requested > options.maxOutput) updated[field] = options.maxOutput;
+    }
+  }
+  if (updated.stream === true) {
+    const streamOptions = updated.stream_options;
+    if (streamOptions == null) updated.stream_options = { include_usage: true };
+    else if (typeof streamOptions === "object" && !Array.isArray(streamOptions) && !("include_usage" in streamOptions)) {
+      updated.stream_options = { ...streamOptions, include_usage: true };
+    }
+  }
+  return updated;
+}

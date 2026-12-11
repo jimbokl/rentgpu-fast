@@ -3,7 +3,15 @@ set -Eeuo pipefail
 cd -- "$(dirname -- "$0")"
 root=$PWD
 port=${1:-8098}
-[[ "$port" =~ ^[0-9]{1,5}$ ]] && ((port > 0 && port < 65536))
+context=${2:-204800}
+drafting=${3:-dflash2}
+[[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port < 65536)) || exit 2
+case "$context" in 32768|65536|131072|204800) ;; *) exit 2 ;; esac
+case "$drafting" in
+    dflash2) drafter=(--drafter dflash2 --drafter-path "$root/draft") ;;
+    off) drafter=(--drafter none) ;;
+    *) exit 2 ;;
+esac
 test -f .ready
 mkdir -p logs
 if [[ -e serve.failed ]]; then cat serve.failed >&2; exit 1; fi
@@ -20,9 +28,9 @@ nohup bash -c '
         exit 1
     }
 ' seppia-launch "$root/bin/seppia" serve "$model" \
-    --host 127.0.0.1 --port "$port" --ctx 204800 \
+    --host 127.0.0.1 --port "$((10#$port))" --ctx "$context" \
     --model-id qwen4-35b-a3b-abliterated-q3-strata-1m --no-vision --embed-host \
-    --drafter dflash2 --drafter-path "$root/draft" --quant kv=seal2,draft=int8 \
+    "${drafter[@]}" --quant kv=seal2,draft=int8 \
     --temperature 0 --prefill-chunk 8192 --kv-disk off --max-queue 8 \
     >> "$log" 2>&1 < /dev/null &
 printf '%s\n' "$!" > serve.pid

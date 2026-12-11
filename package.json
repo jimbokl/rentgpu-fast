@@ -1,7 +1,10 @@
 {
   "name": "bb-plugin-tera-qwen-slot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
+  "scripts": {
+    "test": "node --experimental-test-module-mocks --test tests/*.test.mjs"
+  },
   "engines": {
     "bb": ">=0.50",
     "bbPluginSdk": ">=0.6.157"
@@ -13,13 +16,14 @@
       "icon": "Timer"
     },
     "server": "./server.ts",
+    "host": "./host.ts",
     "app": "./app.tsx"
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "typescript": "^5.7.0"

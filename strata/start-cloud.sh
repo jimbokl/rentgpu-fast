@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /workspace/qwen4-strata
+cd -- "$(dirname -- "$0")"
+context=${1:-204800}
+drafting=${2:-dflash2}
+case "$context" in 32768|65536|131072|204800) ;; *) exit 2 ;; esac
+case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 mkdir -p logs state cache/wide64-200k-spill
 if curl -fsS --max-time 2 http://127.0.0.1:8098/health >/dev/null; then
   curl -fsS http://127.0.0.1:8098/health
@@ -19,5 +23,16 @@ if [[ -f state/cloud-control.pid ]]; then
     exit 0
   fi
 fi
-nohup "$python" control/strata.py serve --profile "$PWD/profile.json" --offline >> logs/control.log 2>&1 < /dev/null &
+"$python" - "$context" "$drafting" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+profile = json.loads(Path("profile.json").read_text())
+args = profile["args"]
+args[args.index("--max-context") + 1] = sys.argv[1]
+profile["drafting"] = sys.argv[2]
+Path("state/active-profile.json").write_text(json.dumps(profile))
+PY
+nohup "$python" control/strata.py serve --profile "$PWD/state/active-profile.json" --offline >> logs/control.log 2>&1 < /dev/null &
 echo "$!" > state/cloud-control.pid

@@ -4,16 +4,20 @@ import type { z } from "zod";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
+type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
   starting: "Тераферма подбирает и запускает RTX 4090",
   restoring: "Тераферма восстанавливает рабочую папку",
   loading: "Qwen4 загружает модель",
-  ready: "Qwen4 готова в списке моделей Pi",
+  ready: "Qwen4 готова. В выборе провайдера чата доступны Pi и Microsoft Freehand.",
   reconnecting: "BB восстанавливает SSH-туннель",
   stopping: "Тераферма сохраняет папку и останавливает сервер",
 };
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const tokens = new Intl.NumberFormat("ru-RU");
+const contexts = [[32768, "32K"], [65536, "64K"], [131072, "128K"], [204800, "200K"]] as const;
+const contextLabel = (value: number) => contexts.find(([limit]) => value === limit)?.[1] ?? tokens.format(value);
 function countdown(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -37,16 +41,24 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [now, setNow] = useState(Date.now);
   const [secret, setSecret] = useState("");
   const [engine, setEngine] = useState<"seppia" | "strata">("strata");
+  const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
-  async function act(action: "start" | "stop" | "configure" | "auto_stop") {
+  async function act(action: NonNullable<typeof busy>) {
     setBusy(action);
     setError("");
     try {
+      if ((action === "start" || action === "generation") && draft) {
+        const next = await rpc.call("generation", draft);
+        setStatus(next);
+        if (next.message) return;
+        setDraft(null);
+      }
+      if (action === "generation") return;
       const next = action === "configure" ? await rpc.call("configure", secret.trim())
         : action === "auto_stop" ? await rpc.call("auto_stop", status?.idleDisabled === true)
         : action === "start" ? await rpc.call("start", { rebuild: true, engine })
@@ -58,7 +70,12 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     } finally { setBusy(null); }
   }
   const button = "rounded-md border border-border px-3 py-2 text-sm disabled:opacity-50";
+  const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
+  const options = draft ?? status?.generation;
+  const inference = status?.inference;
+  const gpu = status?.gpu;
+  const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Тераферма останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
   return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
@@ -82,17 +99,66 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <button className={button} disabled={Boolean(busy) || !secret.trim()}>{busy === "configure" ? "Проверяем токен…" : "Подключить токен"}</button>
     </form>}
     {(error || status?.message) && <p role="status" className="mb-4 text-sm">{error || status?.message}</p>}
+    {status?.phase === "off" && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
+      <summary className="cursor-pointer font-medium">Настройки модели · {contextLabel(options.context)}</summary>
+      <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("generation"); }}>
+        <div className="grid grid-cols-2 gap-3">
+          <label>Контекстное окно
+            <select className={control} value={options.context} disabled={Boolean(busy)} onChange={event => {
+              const context = contexts.find(([limit]) => String(limit) === event.target.value)?.[0];
+              if (context) setDraft({ ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput });
+            }}>
+              {contexts.map(([limit, name]) => <option key={limit} value={limit}>{name} · {tokens.format(limit)} токенов</option>)}
+            </select>
+          </label>
+          <label>Лимит ответа, токенов
+            <input className={control} type="number" min="128" max={Math.min(32768, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
+          </label>
+          <label>Температура по умолчанию
+            <input className={control} type="number" min="0" max="2" step="any" value={options.temperature ?? ""} placeholder="Авто" disabled={Boolean(busy)} onChange={event => setDraft({ ...options, temperature: event.target.value === "" ? null : Number(event.target.value) })} />
+          </label>
+          <label>DFlash2
+            <select className={control} value={options.dflash ? "on" : "off"} disabled={Boolean(busy)} onChange={event => setDraft({ ...options, dflash: event.target.value === "on" })}>
+              <option value="on">Включён</option>
+              <option value="off">Выключен</option>
+            </select>
+          </label>
+        </div>
+        <div className="mt-3 flex gap-2">
+          <button className={button} disabled={!draft || Boolean(busy)}>Сохранить параметры</button>
+          {draft && <button className={button} type="button" disabled={Boolean(busy)} onClick={() => setDraft(null)}>Отменить правки</button>}
+        </div>
+      </form>
+    </details>}
+    {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
+      {status.engine === "seppia" ? "Seppia" : "Strata"} · {contextLabel(options.context)} контекст · до {tokens.format(options.maxOutput)} токенов в ответе
+    </p>}
     {status?.download != null && !status.ready && <progress className="mb-4 h-2 w-full accent-primary" value={status.download} max={1} aria-label="Загрузка основных весов Qwen4" />}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>
       <div><dt className="text-muted-foreground">Первый токен на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.ttft_s)} с</dd></div>
     </dl>}
+    {((status?.engine && status.ready) || Boolean(inference?.requests) || gpu) && <section className="mb-4 rounded-md border border-border p-3" aria-label="Счётчик инференса">
+      <h2 className="mb-2 text-sm font-medium">Инференс за аренду</h2>
+      <dl className="grid grid-cols-2 gap-3 text-sm">
+        <div><dt className="text-muted-foreground">Запросы</dt><dd className="font-mono tabular-nums">{tokens.format(inference?.requests ?? 0)}{inference?.failed ? ` · ${tokens.format(inference.failed)} ошибок` : ""}</dd></div>
+        <div><dt className="text-muted-foreground">Вход / выход, токенов</dt><dd className="font-mono tabular-nums">{inference?.reported ? `${tokens.format(inference.inputTokens)} / ${tokens.format(inference.outputTokens)}` : "—"}</dd></div>
+        {inference?.lastUsage && status?.engine && <div><dt className="text-muted-foreground">Вход последнего запроса</dt><dd className="font-mono tabular-nums">{tokens.format(inference.lastUsage.inputTokens)} / {tokens.format(status.generation.context)}</dd></div>}
+        {gpu?.powerW != null && <div><dt className="text-muted-foreground">Мощность GPU</dt><dd className="font-mono tabular-nums">{money.format(gpu.powerW)} Вт</dd></div>}
+        {gpu?.usedMiB != null && gpu.totalMiB != null && <div><dt className="text-muted-foreground">Видеопамять</dt><dd className="font-mono tabular-nums">{money.format(gpu.usedMiB / 1024)} / {money.format(gpu.totalMiB / 1024)} ГиБ</dd></div>}
+        {gpu?.utilization != null && <div><dt className="text-muted-foreground">Загрузка GPU</dt><dd className="font-mono tabular-nums">{tokens.format(gpu.utilization)}%</dd></div>}
+        {gpu?.temperature != null && <div><dt className="text-muted-foreground">Температура GPU</dt><dd className="font-mono tabular-nums">{tokens.format(gpu.temperature)} °C</dd></div>}
+        {gpu && gpu.coveredSeconds > 0 && <div><dt className="text-muted-foreground">Энергия GPU по замерам</dt><dd className="font-mono tabular-nums">≈ {money.format(gpu.energyWh)} Вт·ч</dd></div>}
+      </dl>
+      {gpu && now - gpu.sampledAt > 25000 && <p className="mt-2 text-xs text-muted-foreground">Последние показания GPU в {new Date(gpu.sampledAt).toLocaleTimeString("ru-RU")}.</p>}
+      {inference && inference.reported < inference.requests && <p className="mt-2 text-xs text-muted-foreground">Число токенов получено для {inference.reported} из {inference.requests} запросов.</p>}
+    </section>}
     {status?.deadline != null && <div className="mb-4">
       <div role="timer" aria-label="Время аренды" className="font-mono text-3xl tabular-nums">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</div>
       <p className="mt-1 text-sm text-muted-foreground">Время платной аренды</p>
     </div>}
     <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Модель обрабатывает запрос. Отсчёт простоя приостановлен." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
-    {status?.hourlyRub != null && <p className="mt-2 text-sm text-muted-foreground">{money.format(status.hourlyRub)} ₽/ч{status.costRub != null ? ` · аренда ${money.format(status.costRub)} ₽` : ""}{status.trafficRub != null ? ` · трафик ${money.format(status.trafficRub)} ₽` : ""}</p>}
+    {status?.hourlyRub != null && <p className="mt-2 text-sm text-muted-foreground">{money.format(status.hourlyRub)} ₽/ч{totalRub != null && (status.costRub != null || status.trafficRub != null) ? ` · всего ${money.format(totalRub)} ₽` : ""}{status.trafficRub != null ? ` · из них трафик ${money.format(status.trafficRub)} ₽` : ""}</p>}
     {status && <a className="mt-3 inline-block text-sm underline" href={status.dashboard} target="_blank" rel="noreferrer">{status.serverId ? `Аренда #${status.serverId}` : "Кабинет Терафермы"}</a>}
   </section>;
 }

@@ -1,48 +1,114 @@
 import { createServer, request } from "node:http";
 import { pipeline } from "node:stream";
+import { applyGeneration, defaultGeneration, type Generation } from "./generation.ts";
+import { emptyInference, usageReader, type Inference } from "./inference.ts";
 
 export const modelPort = 18098;
 export const tunnelPort = 18198;
 const inferencePath = /^\/(?:v1\/)?(?:chat\/completions|completions|responses|embeddings|completion)\/?$/;
+const chatPath = /^\/(?:v1\/)?chat\/completions\/?$/;
+const maxChatBytes = 32 * 1024 * 1024;
 
-export function modelProxy() {
+export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
   const active = new Set<object>();
   let lastActivity: number | null = null;
   let accepting = false;
+  let generation = defaultGeneration;
+  let totals: Inference = emptyInference;
+  let epoch = 0;
   let unavailable = "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.";
-  const server = createServer((incoming, outgoing) => {
+  const server = createServer(async (incoming, outgoing) => {
     if (!accepting) {
       outgoing.writeHead(503, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({ error: { message: unavailable } }));
       return;
     }
     const path = incoming.url ?? "/";
-    const generation = incoming.method === "POST" && inferencePath.test(path.split("?")[0]);
-    const headers = { ...incoming.headers, host: `127.0.0.1:${tunnelPort}` };
+    const route = path.split("?")[0];
+    const inference = incoming.method === "POST" && inferencePath.test(route);
+    const headers = { ...incoming.headers, host: `127.0.0.1:${upstreamPort}` };
     delete headers.authorization;
-    const upstream = request({ host: "127.0.0.1", port: tunnelPort, method: incoming.method, path, headers });
-    if (generation) active.add(upstream);
-    function finish() {
-      if (active.delete(upstream)) lastActivity = Date.now();
+    const currentEpoch = epoch;
+    if (inference) active.add(incoming);
+
+    function finish(failed: boolean, usage: Inference["lastUsage"] = null) {
+      if (!active.delete(incoming) || currentEpoch !== epoch) return;
+      lastActivity = Date.now();
+      totals = {
+        requests: totals.requests + 1, failed: totals.failed + Number(failed), reported: totals.reported + Number(usage !== null),
+        inputTokens: totals.inputTokens + (usage?.inputTokens ?? 0), outputTokens: totals.outputTokens + (usage?.outputTokens ?? 0),
+        lastUsage: usage ?? totals.lastUsage,
+      };
     }
+
+    let body: Buffer | undefined;
+    if (inference && chatPath.test(route) && (!headers["content-encoding"] || headers["content-encoding"] === "identity")) {
+      const options = generation;
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      try {
+        for await (const chunk of incoming.iterator({ destroyOnReturn: false })) {
+          bytes += chunk.length;
+          if (bytes > maxChatBytes) {
+            outgoing.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+            outgoing.end(JSON.stringify({ error: { message: "Запрос превышает 32 МиБ." } }));
+            incoming.resume();
+            finish(true);
+            return;
+          }
+          chunks.push(chunk);
+        }
+      } catch {
+        finish(true);
+        return;
+      }
+      body = Buffer.concat(chunks, bytes);
+      try { body = Buffer.from(JSON.stringify(applyGeneration(JSON.parse(body.toString()), options))); }
+      catch { /* Let the model server handle a malformed payload. */ }
+      delete headers["transfer-encoding"];
+      headers["content-length"] = String(body.length);
+    }
+    if (outgoing.destroyed || !accepting || epoch !== currentEpoch) {
+      if (!outgoing.destroyed) {
+        outgoing.writeHead(503, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error: { message: unavailable } }));
+      }
+      finish(true);
+      return;
+    }
+    const upstream = request({ host: "127.0.0.1", port: upstreamPort, method: incoming.method, path, headers });
     upstream.on("error", () => {
-      finish();
+      finish(true);
       if (!outgoing.headersSent) outgoing.writeHead(502);
       outgoing.end();
     });
     upstream.on("response", response => {
-      outgoing.writeHead(response.statusCode ?? 502, response.headers);
-      pipeline(response, outgoing, () => finish());
+      const status = response.statusCode ?? 502;
+      const reader = inference && status < 400 ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
+      if (reader) response.on("data", chunk => reader.write(chunk));
+      outgoing.writeHead(status, response.headers);
+      pipeline(response, outgoing, error => {
+        const result = reader?.finish();
+        finish(Boolean(error) || status >= 400 || result?.failed === true, result?.usage);
+      });
     });
-    outgoing.on("close", () => { upstream.destroy(); finish(); });
-    incoming.pipe(upstream);
+    outgoing.on("close", () => {
+      if (!outgoing.writableFinished) finish(true);
+      upstream.destroy();
+    });
+    if (body === undefined) {
+      incoming.on("error", error => upstream.destroy(error));
+      incoming.pipe(upstream);
+    } else upstream.end(body);
   });
   return {
     async listen() {
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
-        server.listen(modelPort, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+        server.listen(localPort, "127.0.0.1", () => { server.off("error", reject); resolve(); });
       });
+      const address = server.address();
+      return typeof address === "object" && address ? address.port : localPort;
     },
     close() { server.close(); server.closeAllConnections(); },
     allow(value: boolean) { accepting = value; },
@@ -50,5 +116,8 @@ export function modelProxy() {
     arm() { if (lastActivity === null) lastActivity = Date.now(); },
     reset() { lastActivity = null; },
     activity() { return { active: active.size, lastActivity }; },
+    setGeneration(value: Generation) { generation = value; },
+    setInference(value: Inference) { epoch++; totals = value; },
+    inference() { return totals; },
   };
 }

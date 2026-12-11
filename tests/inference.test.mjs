@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import test from "node:test";
+import { generationSchema } from "../generation.ts";
+import { emptyInference, readGpu, usageReader } from "../inference.ts";
+import { modelProxy } from "../model-proxy.ts";
+
+test("applies the selected limits, relays SSE and counts each request once", async t => {
+  const received = [];
+  const upstream = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    received.push({ body: text ? JSON.parse(text) : null, auth: req.headers.authorization });
+    if (req.url === "/v1/models") return res.end("{}");
+    if (received.length === 2) { res.statusCode = 429; return res.end("{}"); }
+    if (received.length === 3) {
+      res.setHeader("Content-Type", "application/json");
+      return res.end(JSON.stringify({ usage: { prompt_tokens: 19, completion_tokens: 3 } }));
+    }
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.write('data: {"choices":[{"delta":{"content":"ответ"}}]}\n\n');
+    res.write('data: {"usage":{"prompt_tokens":12,');
+    setImmediate(() => res.end('"completion_tokens":4}}\n\ndata: [DONE]\n\n'));
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const port = await proxy.listen();
+  proxy.setGeneration({ context: 65536, maxOutput: 2048, temperature: 0.3, dflash: false });
+  proxy.allow(true);
+  const base = `http://127.0.0.1:${port}`;
+
+  const chat = body => fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { Authorization: "local-test" }, body: JSON.stringify(body) });
+  const response = await chat({ stream: true, max_tokens: 10000 });
+  assert.match(await response.text(), /ответ.*\n[\s\S]*\[DONE\]/);
+  assert.deepEqual(received[0], { body: { stream: true, max_tokens: 2048, temperature: 0.3, stream_options: { include_usage: true } }, auth: undefined });
+  const failure = await chat({ temperature: 0, stream: true, max_completion_tokens: 512, stream_options: { include_usage: false } });
+  assert.equal(failure.status, 429);
+  await failure.text();
+  assert.deepEqual(received[1].body, { temperature: 0, stream: true, max_completion_tokens: 512, stream_options: { include_usage: false } });
+  await (await chat({ messages: [] })).text();
+  assert.equal(received[2].body.max_tokens, 2048);
+  const lastActivity = proxy.activity().lastActivity;
+  await (await fetch(`${base}/v1/models`)).text();
+  assert.deepEqual(proxy.activity(), { active: 0, lastActivity });
+  assert.deepEqual(proxy.inference(), { requests: 3, failed: 1, reported: 2, inputTokens: 31, outputTokens: 7, lastUsage: { inputTokens: 19, outputTokens: 3 } });
+  proxy.setInference(emptyInference);
+  assert.equal(proxy.inference().requests, 0);
+});
+
+test("parses split UTF-8 SSE events and tracks GPU energy only between observed samples", () => {
+  const reader = usageReader(true);
+  const encoded = Buffer.from('data: {"error":{"message":"сбой"}}\r\n\r\ndata: {"usage":\r\ndata: {"prompt_tokens":24,"completion_tokens":8}}\r\n\r\n');
+  for (const byte of encoded) reader.write(Buffer.from([byte]));
+  assert.deepEqual(reader.finish(), { failed: true, usage: { inputTokens: 24, outputTokens: 8 } });
+  const first = readGpu("120.0, 9320, 24564, 62, 55", null, 1000);
+  const later = readGpu("240, 9330, 24564, 94, 58", first, 11000);
+  assert.equal(later.energyWh, 0.5);
+  assert.equal(later.coveredSeconds, 10);
+  const gap = readGpu("500, 9300, N/A, 92, 63", later, 50000);
+  assert.equal(gap.energyWh, 0.5);
+  assert.equal(gap.totalMiB, null);
+  assert.equal(readGpu("unexpected output", null, 11000), null);
+  assert.equal(generationSchema.safeParse({ context: 32768, maxOutput: 32768, temperature: null, dflash: true }).success, false);
+});

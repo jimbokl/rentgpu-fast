@@ -40,7 +40,14 @@ type Offer = z.infer<typeof offerSchema>;
 const expectedCost = (offer: Offer) => offer.price * plannedHours + (offer.traffic_rub ?? Infinity) * initialDownloadGb;
 
 export class TerafermaError extends Error {
-  constructor(message: string, readonly status: number, readonly saving: boolean) { super(message); }
+  readonly status: number;
+  readonly saving: boolean;
+
+  constructor(message: string, status: number, saving: boolean) {
+    super(message);
+    this.status = status;
+    this.saving = saving;
+  }
 
   get offerUnavailable() {
     return [400, 404, 409].includes(this.status) && /машин[ау].*(?:занял|занят|недоступ)|похожих свободных/i.test(this.message);

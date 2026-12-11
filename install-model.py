@@ -1,31 +1,73 @@
+import argparse
 import json
 import os
 from pathlib import Path
 import tempfile
+
+def write_config(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+        json.dump(value, temp, ensure_ascii=False, indent=2)
+        temp.write("\n")
+    try:
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800))
+parser.add_argument("--max-tokens", type=int)
+args = parser.parse_args()
+if (args.context is None) != (args.max_tokens is None):
+    parser.error("--context and --max-tokens must be set together")
+if args.max_tokens is not None and not 128 <= args.max_tokens < min(args.context, 32769):
+    parser.error("max tokens must be in [128, 32768] and smaller than context")
 
 agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi" / "agent"))
 agent_dir.mkdir(parents=True, exist_ok=True)
 config_path = agent_dir / "models.json"
 config = json.loads(config_path.read_text()) if config_path.exists() else {}
 providers = config.setdefault("providers", {})
+model_id = "qwen4-35b-a3b-abliterated-q3-strata-1m"
+changed = False
 if "teraferma-qwen4" not in providers:
     providers["teraferma-qwen4"] = {
         "baseUrl": "http://127.0.0.1:18098/v1",
         "api": "openai-completions",
         "apiKey": "local",
         "models": [{
-            "id": "qwen4-35b-a3b-abliterated-q3-strata-1m",
-            "name": "Qwen4 35B · RentGPU Fast · 200K",
+            "id": model_id,
+            "name": "Qwen4 35B · RentGPU Fast",
             "contextWindow": 204800,
             "maxTokens": 8192,
             "reasoning": False,
             "input": ["text"],
         }],
     }
-    with tempfile.NamedTemporaryFile(mode="w", dir=agent_dir, delete=False) as temp:
-        json.dump(config, temp, ensure_ascii=False, indent=2)
-        temp.write("\n")
-    try:
-        os.replace(temp.name, config_path)
-    finally:
-        Path(temp.name).unlink(missing_ok=True)
+    changed = True
+
+if args.context is not None:
+    provider = providers["teraferma-qwen4"]
+    model = next((entry for entry in provider.get("models", []) if entry.get("id") == model_id), None)
+    if model is not None:
+        display = model.get("name")
+        if isinstance(display, str) and display.endswith(" · 200K") and args.context != 204800:
+            model["name"] = display.removesuffix(" · 200K")
+            changed = True
+        if model.get("contextWindow") != args.context or model.get("maxTokens") != args.max_tokens:
+            model.update(contextWindow=args.context, maxTokens=args.max_tokens)
+            changed = True
+
+if changed:
+    write_config(config_path, config)
+
+freehand_path = Path.home() / ".local" / "share" / "rentgpu-fast" / "freehand" / "data" / "config.json"
+if args.context is not None or not freehand_path.exists():
+    freehand = json.loads(freehand_path.read_text()) if freehand_path.exists() else {}
+    desired = dict(provider="openai-chat", model=model_id, context_window=args.context or 204800,
+                   max_output_tokens=args.max_tokens or 8192)
+    if not freehand_path.exists() or any(freehand.get(key) != value for key, value in desired.items()):
+        freehand.update(desired)
+        freehand.setdefault("unbounded_connection_retries", False)
+        write_config(freehand_path, freehand)

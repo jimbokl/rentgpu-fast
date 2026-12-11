@@ -5,13 +5,18 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { modelPort, modelProxy, tunnelPort } from "./model-proxy";
-import { catalogCap, dashboard, diskGb, gpu, initialDownloadGb, teraferma, template, tokenSettings, TerafermaError, type Instance } from "./teraferma";
+import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
+import { defaultGeneration, generationSchema, type Generation } from "./generation.ts";
+import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
+import { catalogCap, dashboard, diskGb, gpu, initialDownloadGb, teraferma, template, tokenSettings, TerafermaError, type Instance } from "./teraferma.ts";
 
 const run = promisify(execFile);
 const host = "root@teraferma.io";
 const key = `${homedir()}/.ssh/teraferma_qwen4_ed25519`;
 const assets = `${homedir()}/.local/share`;
+const piConfig = `${assets}/rentgpu-fast/install-model.py`;
+const freehandDir = `${assets}/rentgpu-fast/freehand`;
+const modelId = "qwen4-35b-a3b-abliterated-q3-strata-1m";
 const engineSchema = z.enum(["seppia", "strata"]);
 const engineFiles = {
   strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json"] },
@@ -28,6 +33,9 @@ const defaultMinMbps = 1000;
 const weightsBytes = 30_881_001_760;
 const gigabytes = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const pendingWait = 90_000;
+const stopRetryDelay = 30_000;
+const meterKey = "rental-meter";
+const optionsKey = "generation-options";
 const inspectSetup = (remoteDir: string) => `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
 if test -f setup.failed || test -f serve.failed; then printf failed
@@ -45,6 +53,7 @@ const rentalSchema = z.object({
   rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
   idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
+  generation: generationSchema.optional(), stopAttemptedAt: z.number().optional(),
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
@@ -52,9 +61,11 @@ const metricsSchema = z.object({ decode_tok_s: z.number().nonnegative(), ttft_s:
 const strataMetricsSchema = z.object({ requests: z.array(z.object({
   decode_ms: z.number().nonnegative(), first_engine_token_s: z.number().nonnegative(), engine_generated: z.number().int().nonnegative(),
 })) });
+const meterSchema = z.object({ id: z.number().int().positive(), inference: inferenceSchema, gpu: gpuSchema.nullable() });
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(),
+  generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
@@ -65,6 +76,7 @@ const statusSchema = z.object({
 export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
+  generation: { input: generationSchema, output: statusSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
   attach: { input: z.object({ id: z.number().int().positive(), minMbps: z.number().int().positive(), engine: engineSchema.optional() }), output: statusSchema },
   auto_stop: { input: z.boolean(), output: statusSchema },
@@ -78,13 +90,13 @@ const closeTunnel = (port: number, path = socket) => run("/usr/bin/ssh", [...ssh
 const tunnelIsRunning = (port: number, signal: AbortSignal) =>
   run("/usr/bin/ssh", [...sshArgs(port), "-S", socket, "-O", "check", host], { timeout: 3500, signal }).then(() => true, () => false);
 
-async function ready(signal: AbortSignal) {
+async function ready(context: number, signal: AbortSignal) {
   try {
     const response = await fetch(`http://127.0.0.1:${tunnelPort}/health`, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(healthTimeout)]),
     });
     const health = await response.json();
-    return response.ok && health.loaded === true && health.max_context === 204800 && health.model === "qwen4-35b-a3b-abliterated-q3-strata-1m";
+    return response.ok && health.loaded === true && health.max_context === context && health.model === modelId;
   } catch { return false; }
 }
 
@@ -92,15 +104,48 @@ const matching = (srv: Instance) => srv.status !== "stopped" && srv.gpu === gpu 
 const describe = (error: unknown) => error instanceof Error ? error.message : "Тераферма недоступна.";
 
 export default async function plugin(bb: BbPluginApi) {
+  bb.providers.register({
+    id: "rentgpu-freehand",
+    displayName: "Microsoft Freehand · RentGPU Fast",
+    family: "acp",
+    experimental_bridgeOptions: {
+      acpDialect: "acp",
+      acpLaunchSpec: {
+        displayName: "Microsoft Freehand · RentGPU Fast",
+        command: `${freehandDir}/bin/freehand`,
+        args: ["--provider", "openai-chat", "--api-base", `http://127.0.0.1:${modelPort}/v1`, "--api-key-env", "RENTGPU_FREEHAND_KEY", "--model", modelId, "acp"],
+        env: { FREEHAND_HOME: `${freehandDir}/data`, RENTGPU_FREEHAND_KEY: "local" },
+      },
+    },
+    maintenance: { health: true },
+    capabilities: {
+      supportsServiceTier: false, supportsNativeUserQuestion: false, fork: "none", supportsManualCompaction: false,
+      supportsThreadArchive: false, supportsThreadRename: false, permissionModes: ["full"], reasoningLevels: ["none"],
+    },
+    composerActions: [],
+    models: { scope: "host", fallback: [{ id: "acp-default", displayName: "Qwen4 35B · RentGPU Fast",
+      description: "Локальная модель на арендной GPU", isDefault: true, defaultReasoningEffort: "none", supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Настройки генерации RentGPU Fast" }] }] },
+    strings: {
+      signInHint: "Запустите аренду RentGPU Fast. Freehand подключается к локальному API.",
+      expiredHint: "Проверьте готовность модели в панели RentGPU Fast.",
+      installUrl: "https://github.com/jimbokl/rentgpu-fast#выбор-харнесса",
+    },
+  });
   const settings = bb.settings.define({ apiToken: { type: "string", label: "API-токен Терафермы", secret: true } });
   let token = (await settings.get()).apiToken;
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
+  let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
   const canUseStrata = await access(`${engineFiles.strata.local}/profile.json`).then(() => true, () => false);
   const old = z.object({ port: z.number().int().min(1).max(65535), url: z.string() }).safeParse(await bb.storage.kv.get("hour-slot"));
   const oldId = old.success ? /^https:\/\/teraferma\.io\/kabinet\/#server\/(\d{1,12})$/.exec(old.data.url)?.[1] : undefined;
   let legacyId = !managed.success && oldId ? Number(oldId) : null;
   const proxy = modelProxy();
+  proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : generation));
+  const savedMeter = meterSchema.safeParse(await bb.storage.kv.get(meterKey)).data;
+  let meter = !rental || savedMeter?.id === rental.id ? savedMeter : undefined;
+  let meterId = meter?.id;
+  if (meter) proxy.setInference(meter.inference);
   const abort = new AbortController();
   let listening = false;
   let instance: Instance | null = null;
@@ -117,6 +162,8 @@ export default async function plugin(bb: BbPluginApi) {
   let download: number | null = null;
   let metrics: z.infer<typeof metricsSchema> | null = null;
   let lastMetricsAt = 0;
+  let gpuMetrics = meter?.gpu ?? null;
+  let lastGpuAt = 0;
   let setupFailure: string | null = null;
   let connection: AbortController | null = null;
   let lastConnect = 0;
@@ -157,6 +204,25 @@ export default async function plugin(bb: BbPluginApi) {
     message = describe(error);
   }
   const canStop = () => Boolean(rental?.id && !rental.stopping && instance?.status !== "stopped");
+  const syncPi = (value: Generation) => run("/usr/bin/python3", [piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput)], { timeout: 5000 });
+
+  async function persistMeter(id: number) {
+    const inference = proxy.inference();
+    if (meter?.id === id && meter.inference === inference && meter.gpu === gpuMetrics) return;
+    const snapshot = { id, inference, gpu: gpuMetrics };
+    await bb.storage.kv.set(meterKey, snapshot);
+    meter = snapshot;
+  }
+
+  function sampleGpu(id: number, port: number) {
+    if (Date.now() - lastGpuAt < 8000) return;
+    lastGpuAt = Date.now();
+    const command = "nvidia-smi --query-gpu=power.draw,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits -i 0";
+    void run("/usr/bin/ssh", [...sshArgs(port, id), "-S", socket, host, command], { timeout: 3000, signal: abort.signal })
+      .then(({ stdout }) => {
+        if (rental?.id === id && !rental.stopping) gpuMetrics = readGpu(stdout, gpuMetrics, Date.now()) ?? gpuMetrics;
+      }, () => { /* GPU telemetry is optional. */ });
+  }
   function readStatus(): z.infer<typeof statusSchema> {
     const activity = proxy.activity();
     const billingAt = rental?.billingAt ?? null;
@@ -164,6 +230,7 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       configured: Boolean(token), invalidToken, ready: isReady, active: activity.active,
       engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
+      generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
       phase: rental?.stopping ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
       hourlyRub: displayedInstance?.price_rub_hour ?? null, costRub: displayedInstance?.cost_rub ?? null,
@@ -189,7 +256,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (connecting || Date.now() - lastConnect < 20_000) return;
     lastConnect = Date.now();
     const controller = new AbortController();
-    const config = engineFiles[rental?.engine ?? "strata"];
+    const engine = rental?.engine ?? "strata";
+    const config = engineFiles[engine];
+    const model = rental?.generation ?? defaultGeneration;
+    const launchArgs = `${engine === "seppia" ? "8098 " : ""}${model.context} ${model.dflash ? "dflash2" : "off"}`;
     connection = controller;
     const signal = AbortSignal.any([controller.signal, abort.signal]);
     connecting = (async () => {
@@ -226,7 +296,7 @@ export default async function plugin(bb: BbPluginApi) {
           setupMessage = null;
           download = null;
         }
-        await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh`], { timeout: 16000, signal });
+        await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh ${launchArgs}`], { timeout: 16000, signal });
         if (openTunnel) {
           await run("/usr/bin/ssh", [...args, "-M", "-S", socket, "-fNT", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${tunnelPort}:127.0.0.1:8098`, host], { timeout: 15000, signal });
           tunnelPortNumber = port;
@@ -244,7 +314,7 @@ export default async function plugin(bb: BbPluginApi) {
       connect(port, hostId, current.rebuild === true, true);
       return;
     }
-    if (await ready(abort.signal)) {
+    if (await ready((current.generation ?? defaultGeneration).context, abort.signal)) {
       healthFailures = 0;
       isReady = true;
       if (!hasBeenReady) {
@@ -254,6 +324,7 @@ export default async function plugin(bb: BbPluginApi) {
         proxy.arm();
       }
       proxy.allow(true);
+      sampleGpu(hostId, port);
       if (Date.now() - lastMetricsAt >= 8000) {
         lastMetricsAt = Date.now();
         const seppia = current.engine === "seppia";
@@ -279,11 +350,12 @@ export default async function plugin(bb: BbPluginApi) {
 
     healthFailures++;
     if (healthFailures < healthFailuresBeforeRecovery || abort.signal.aborted) return;
+    if (proxy.activity().active) return;
+    isReady = false;
+    proxy.allow(false);
+    proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
     if (!await tunnelIsRunning(port, abort.signal)) {
-      if (abort.signal.aborted || proxy.activity().active) return;
-      isReady = false;
-      proxy.allow(false);
-      proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
+      if (abort.signal.aborted) return;
       tunnelPortNumber = null;
       lastConnect = 0;
       connect(port, hostId, current.rebuild === true, true);
@@ -293,21 +365,24 @@ export default async function plugin(bb: BbPluginApi) {
       connect(port, hostId, current.rebuild === true, false);
     }
   }
-  async function requestStop(reason: "manual" | "idle" | "setup") {
+  async function sendStop(current: Rental) {
+    if (!current.id || Date.now() - (current.stopAttemptedAt ?? 0) < stopRetryDelay) return;
+    await store({ ...current, stopAttemptedAt: Date.now() });
+    await api().stop(current.id, current.verified === true && !current.rebuild);
+  }
+
+  async function requestStop(reason: "manual" | "idle" | "setup" | "network") {
     const current = rental;
     if (!current?.id || !canStop()) return;
     const activity = proxy.activity();
     if (reason === "idle" && (current.idleDisabled || activity.active || activity.lastActivity === null || Date.now() - activity.lastActivity < idle)) return;
+    const intent = { ...current, stopping: reason === "setup" ? "manual" as const : reason,
+      ...(reason === "setup" && { failure: setupFailure ?? "Срок подготовки истёк. Аренда останавливается." }) };
+    await store(intent);
     proxy.allow(false);
-    try {
-      await api().stop(current.id, current.verified === true && !current.rebuild);
-      await store({ ...current, stopping: reason === "setup" ? "manual" : reason, ...(reason === "setup" && { failure: setupFailure ?? "Срок подготовки истёк. Аренда остановлена." }) });
-      isReady = false;
-      message = null;
-    } catch (error) {
-      proxy.allow(isReady);
-      throw error;
-    }
+    isReady = false;
+    message = null;
+    await sendStop(intent);
   }
   async function reconcile() {
     if ((!rental && !legacyId) || !token || invalidToken || abort.signal.aborted) return;
@@ -317,7 +392,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (legacy.status === "stopped") previousInstance = legacy;
       else if (matching(legacy)) {
         const stopping = legacy.note?.startsWith("Сохраняем папку") ? "manual" : undefined;
-        await store({ id: legacyId, requestedAt: Date.now(), ...(stopping && { stopping, verified: true }) });
+        await store({ id: legacyId, requestedAt: Date.now(), ...(stopping && { stopping, verified: true, stopAttemptedAt: Date.now() }) });
       }
       await bb.storage.kv.delete("hour-slot");
       legacyId = null;
@@ -335,13 +410,20 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
     instance = await client.get(rental.id);
+    if (meterId !== rental.id) {
+      meterId = rental.id;
+      proxy.setInference(emptyInference);
+      gpuMetrics = null;
+      lastGpuAt = 0;
+    }
     message = null;
-    if (instance.status === "stopped") {
+    if (instance.status === "stopped" && instance.billing !== true) {
       const stopped = instance;
       const retryOffer = rental.stopping === "network" && !rental.retriedNetwork && rental.billingAt === undefined
         && stopped.cost_rub === 0 && stopped.traffic_rub === 0 ? rental.offerId : undefined;
       const minMbps = rental.minMbps;
       const engine = rental.engine;
+      const previousGeneration = rental.generation ?? defaultGeneration;
       previousInstance = stopped;
       lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
       const networkFailure = `Тераферма подставила машину с каналом ниже ${minMbps} Мбит/с. Сервер остановлен.`;
@@ -349,6 +431,7 @@ export default async function plugin(bb: BbPluginApi) {
       await store(null);
       updatePower(false);
       await stopLocal();
+      await persistMeter(stopped.id).catch(() => undefined);
       setupMessage = null;
       download = null;
       setupFailure = null;
@@ -356,7 +439,7 @@ export default async function plugin(bb: BbPluginApi) {
       instance = null;
       if (retryOffer !== undefined) {
         try {
-          await start({ rebuild: true, minMbps, engine }, retryOffer);
+          await start({ rebuild: true, minMbps, engine }, retryOffer, previousGeneration);
           message = "Тераферма выдала медленную машину. Проверяем следующее предложение RTX 4090.";
         } catch (error) {
           handleError(error);
@@ -366,19 +449,23 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return;
     }
-    const mbps = instance.specs?.net_down_mbps;
-    if (rental.minMbps && !rental.stopping && !rental.verified && mbps != null && mbps < rental.minMbps) {
-      await client.stop(rental.id, false);
-      await store({ ...rental, stopping: "network" });
-      return;
-    }
+    await persistMeter(instance.id).catch(() => undefined);
     if (instance.billing && !rental.billingAt) {
       const since = Date.parse(instance.billing_since ?? "");
       const billingAt = Number.isFinite(since) ? Math.min(Date.now(), Math.max(rental.requestedAt, since)) : Date.now();
       await store({ ...rental, billingAt });
     }
     updatePower(Boolean(rental?.billingAt));
-    if (!rental || rental.stopping) return;
+    if (!rental) return;
+    if (rental.stopping) {
+      if (!["stopping", "saving", "stopped"].includes(instance.status)) await sendStop(rental);
+      return;
+    }
+    const mbps = instance.specs?.net_down_mbps;
+    if (rental.minMbps && !rental.stopping && !rental.verified && mbps != null && mbps < rental.minMbps) {
+      await requestStop("network");
+      return;
+    }
     if (setupFailure) {
       await requestStop("setup");
       return;
@@ -387,7 +474,11 @@ export default async function plugin(bb: BbPluginApi) {
       await requestStop("setup");
       return;
     }
-    if (instance.status !== "running" || instance.workspace_ready === false) return;
+    if (instance.status !== "running" || instance.workspace_ready === false) {
+      isReady = false;
+      proxy.allow(false);
+      return;
+    }
     if (instance.workspace_ready === true && rental.billingAt && !rental.rebuild) proxy.arm();
     const access = instance.access?.ssh;
     if (access?.host === "teraferma.io" && access.user === "root") {
@@ -415,7 +506,7 @@ export default async function plugin(bb: BbPluginApi) {
   };
   settings.onChange(value => { token = value.apiToken; invalidToken = false; poll(); });
 
-  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number) {
+  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation) {
     if (rental || legacyId) return readStatus();
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
@@ -448,9 +539,11 @@ export default async function plugin(bb: BbPluginApi) {
     affordable.sort((a, b) => Number((b.net_down ?? 0) >= 1000) - Number((a.net_down ?? 0) >= 1000));
     if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
     if (!affordable.length) throw new Error(`Для часа аренды и загрузки весов нужно около ${Math.ceil(Math.min(...offers.map(startupCost)))} ₽ на балансе.`);
+    await syncPi(model);
+    proxy.setGeneration(model);
     for (const offer of affordable.slice(0, 5)) {
       const pending: Rental = {
-        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine,
+        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model,
         ...(excludedOffer !== undefined && { retriedNetwork: true }),
       };
       await store(pending);
@@ -485,6 +578,14 @@ export default async function plugin(bb: BbPluginApi) {
       message = null;
       poll();
     }),
+    generation: value => safely(async () => {
+      if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
+      await syncPi(value);
+      await bb.storage.kv.set(optionsKey, value);
+      generation = value;
+      proxy.setGeneration(value);
+      message = null;
+    }),
     start: options => safely(() => start(options)),
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
@@ -493,7 +594,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (!matching(current) || !Number.isFinite(created) || Date.now() - created > 900_000) throw new Error("Подключить можно недавно созданную аренду RTX 4090 с PyTorch.");
       const config = engineFiles[engine];
       await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]);
-      await store({ id, requestedAt: created, rebuild: true, minMbps, engine });
+      await syncPi(generation);
+      proxy.setGeneration(generation);
+      await store({ id, requestedAt: created, rebuild: true, minMbps, engine, generation });
       instance = current;
       message = null;
       poll();
