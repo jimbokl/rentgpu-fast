@@ -192,12 +192,24 @@ test("pauses balance polling after two unchanged readings and resumes when a man
   assert.equal(actions.status().balanceRub, 91);
 });
 
+test("saves the next context independently and adjusts an output limit that no longer fits", async t => {
+  const { actions, memory } = await fixture(t);
+  const original = { ...options, maxOutput: 32768 };
+  await actions.generation(original);
+  const smaller = { ...original, context: 32768, maxOutput: 16384 };
+  assert.deepEqual((await actions.set_context(32768)).generation, smaller);
+  assert.deepEqual(memory.get("generation-options"), smaller);
+  assert.ok(state.commands.some(call => call[0] === "/usr/bin/python3" && call.includes("32768") && call.includes("16384")));
+  assert.equal(state.startCount, 0);
+});
+
 test("uses the selected window to launch and verify the engine, retries an unconfirmed stop", async t => {
   const { actions, tick, memory, provider } = await fixture(t);
   assert.equal(provider.id, "rentgpu-freehand");
   assert.equal(provider.icon, "./icons/freehand.svg");
   assert.ok(provider.experimental_bridgeOptions.acpLaunchSpec.args.includes("http://127.0.0.1:18098/v1"));
-  assert.deepEqual((await actions.generation(options)).generation, options);
+  await actions.generation({ ...options, context: 204800 });
+  assert.deepEqual((await actions.set_context(context)).generation, options);
   assert.deepEqual(memory.get("generation-options"), options);
   await actions.start(null);
   await tick();
@@ -215,6 +227,8 @@ test("uses the selected window to launch and verify the engine, retries an uncon
   state.balance = 96;
   await tick(30_001);
   assert.equal(actions.status().balanceRub, 96);
+  assert.match((await actions.set_context(131072)).message, /между арендами/);
+  assert.equal(actions.status().generation.context, context);
   assert.match((await actions.generation({ ...options, dflash: true })).message, /между арендами/);
   state.rejectStop = true;
   assert.equal((await actions.stop()).phase, "stopping");

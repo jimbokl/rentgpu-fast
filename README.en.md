@@ -14,7 +14,7 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your Teraferma account.
 2. Open **RentGPU Fast** in BB and save your Teraferma API token.
-3. In **Настройки модели**, choose a 32K, 64K, 128K or 200K context, output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
+3. Use **Контекстное окно** next to the engine picker to save a 32K, 64K, 128K or 200K context for the next rental. In **Настройки модели**, choose the output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 

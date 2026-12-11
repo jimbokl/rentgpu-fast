@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
+import { contextWindows, withContext } from "./generation";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
@@ -19,8 +20,7 @@ const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const balanceMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
 const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
-const contexts = [[32768, "32K"], [65536, "64K"], [131072, "128K"], [204800, "200K"]] as const;
-const contextLabel = (value: number) => contexts.find(([limit]) => value === limit)?.[1] ?? tokens.format(value);
+const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K" };
 function countdown(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -47,12 +47,13 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "preflight" | "refresh_balance" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "preflight" | "refresh_balance" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
-  async function act(action: NonNullable<typeof busy>) {
+  const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
+  async function act(action: NonNullable<typeof busy>, context?: Generation["context"]) {
     setBusy(action);
     setError("");
     try {
@@ -61,9 +62,13 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: draft?.dflash ?? status?.generation.dflash }));
         return;
       }
+      if (action === "set_context") {
+        if (context !== undefined) setStatus(await rpc.call("set_context", context));
+        return;
+      }
       if (action === "start" || action === "configure") setPreflight(null);
-      if ((action === "start" || action === "generation") && draft) {
-        const next = await rpc.call("generation", draft);
+      if ((action === "start" || action === "generation") && draft && options) {
+        const next = await rpc.call("generation", options);
         setStatus(next);
         if (next.message) return;
         setDraft(null);
@@ -84,7 +89,6 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
   const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
-  const options = draft ?? status?.generation;
   const inference = status?.inference;
   const gpu = status?.gpu;
   const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
@@ -104,12 +108,22 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </dl>
       <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>
     </section>}
-    {status?.phase === "off" && status.canUseStrata && <label className="mt-3 flex items-center gap-2 text-sm">Движок
-      <select className="rounded-md border border-border bg-background px-2 py-1" value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
-        <option value="strata">Strata · 200K</option>
-        <option value="seppia">Seppia · эксперимент</option>
-      </select>
-    </label>}
+    {status && <div className="mt-4 flex flex-wrap gap-3 text-sm">
+      {status.phase === "off" && status.canUseStrata && <label className="min-w-0 flex-1 basis-36">Движок
+        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
+          <option value="strata">Strata · Wide‑64</option>
+          <option value="seppia">Seppia · эксперимент</option>
+        </select>
+      </label>}
+      <label className="min-w-0 flex-1 basis-36">Контекстное окно
+        <select className={control} value={status.generation.context} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+          const context = contextWindows.find(limit => String(limit) === event.target.value);
+          if (context !== undefined && context !== status.generation.context) void act("set_context", context);
+        }}>
+          {contextWindows.map(limit => <option key={limit} value={limit}>{contextLabels[limit]} · {tokens.format(limit)} токенов</option>)}
+        </select>
+      </label>
+    </div>}
     <div className="my-5 flex flex-wrap gap-2">
       <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || Boolean(busy)}>Запустить сервер и начать работать</button>
       {canStart && <button className={button} onClick={() => void act("preflight")} disabled={Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
@@ -133,17 +147,9 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     </form>}
     {(error || status?.message) && <p role="status" className="mb-4 text-sm">{error || status?.message}</p>}
     {status?.phase === "off" && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
-      <summary className="cursor-pointer font-medium">Настройки модели · {contextLabel(options.context)}</summary>
+      <summary className="cursor-pointer font-medium">Настройки модели</summary>
       <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("generation"); }}>
         <div className="grid grid-cols-2 gap-3">
-          <label>Контекстное окно
-            <select className={control} value={options.context} disabled={Boolean(busy)} onChange={event => {
-              const context = contexts.find(([limit]) => String(limit) === event.target.value)?.[0];
-              if (context) setDraft({ ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput });
-            }}>
-              {contexts.map(([limit, name]) => <option key={limit} value={limit}>{name} · {tokens.format(limit)} токенов</option>)}
-            </select>
-          </label>
           <label>Лимит ответа, токенов
             <input className={control} type="number" min="128" max={Math.min(32768, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
           </label>
@@ -167,7 +173,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </form>
     </details>}
     {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
-      {status.engine === "seppia" ? "Seppia" : "Strata"} · {contextLabel(options.context)} контекст · до {tokens.format(options.maxOutput)} токенов в ответе
+      {status.engine === "seppia" ? "Seppia" : "Strata · Wide‑64"} · до {tokens.format(options.maxOutput)} токенов в ответе
     </p>}
     {status?.download != null && !status.ready && <progress className="mb-4 h-2 w-full accent-primary" value={status.download} max={1} aria-label="Загрузка основных весов Qwen4" />}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">

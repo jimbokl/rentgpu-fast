@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { defaultGeneration, generationSchema, type Generation } from "./generation.ts";
+import { contextWindows, defaultGeneration, generationSchema, withContext, type Generation } from "./generation.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
 import { catalogCap, dashboard, diskGb, draftBytes, gpu, teraferma, template, tokenSettings, weightsBytes, TerafermaError, type Instance } from "./teraferma.ts";
 
@@ -89,6 +89,7 @@ export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   refresh_balance: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
+  set_context: { input: z.literal(contextWindows), output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
@@ -648,6 +649,14 @@ export default async function plugin(bb: BbPluginApi) {
     try { await operation(); } catch (error) { handleError(error); }
     return readStatus();
   });
+  async function saveGeneration(value: Generation) {
+    if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
+    await syncPi(value);
+    await bb.storage.kv.set(optionsKey, value);
+    generation = value;
+    proxy.setGeneration(value);
+    message = null;
+  }
   bb.rpc.register(rpcContract, {
     status: readStatus,
     refresh_balance: async () => { await refreshBalance(true); return readStatus(); },
@@ -663,14 +672,8 @@ export default async function plugin(bb: BbPluginApi) {
       message = null;
       poll();
     }),
-    generation: value => safely(async () => {
-      if (rental || legacyId) throw new Error("Изменить параметры можно между арендами.");
-      await syncPi(value);
-      await bb.storage.kv.set(optionsKey, value);
-      generation = value;
-      proxy.setGeneration(value);
-      message = null;
-    }),
+    set_context: context => safely(() => saveGeneration(withContext(generation, context))),
+    generation: value => safely(() => saveGeneration(value)),
     preflight: options => exclusive(async () => {
       try { return (await prepareStart(options, options?.dflash ?? generation.dflash)).preview; }
       catch (error) {

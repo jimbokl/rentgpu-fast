@@ -10,6 +10,10 @@ export const generationSchema = z.object({
 export type Generation = z.infer<typeof generationSchema>;
 export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
 
+export function withContext(options: Generation, context: Generation["context"]): Generation {
+  return { ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput };
+}
+
 export function applyGeneration(body: unknown, options: Generation) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
   const updated = { ...body } as Record<string, unknown>;
