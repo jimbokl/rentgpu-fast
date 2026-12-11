@@ -28,7 +28,7 @@ http = build_opener(ProxyHandler({}), NoRedirect())
 
 
 def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def get(url, timeout=7):
@@ -181,16 +181,29 @@ def exact(expected):
     return sha256(expected.encode()).hexdigest(), failure
 
 
-def tool_call_failure(output):
-    calls = output["tool_calls"]
-    if output["finish_reason"] != "tool_calls":
-        return "unexpected-finish"
-    if len(calls) != 1 or calls[0]["name"] != "read":
-        return "unexpected-tool-call"
-    try:
-        return None if json.loads(calls[0]["arguments"]) == {"path": "fixture.txt"} else "different-tool-arguments"
-    except ValueError:
-        return "invalid-tool-json"
+def unique_json_keys(pairs):
+    value = dict(pairs)
+    if len(pairs) != len(value):
+        raise ValueError("Duplicate JSON key")
+    return value
+
+
+def tool_expectation(expected):
+    arguments = canonical(expected["arguments"])
+
+    def failure(output):
+        calls = output["tool_calls"]
+        if output["finish_reason"] != "tool_calls":
+            return "unexpected-finish"
+        if len(calls) != 1 or calls[0]["name"] != expected["name"]:
+            return "unexpected-tool-call"
+        try:
+            actual = canonical(json.loads(calls[0]["arguments"], object_pairs_hook=unique_json_keys))
+        except ValueError:
+            return "invalid-tool-json"
+        return None if actual == arguments else "different-tool-arguments"
+
+    return "tool:" + sha256(canonical(expected)).hexdigest(), failure
 
 
 def cases(rounds, deep, replays, context):
@@ -204,7 +217,7 @@ def cases(rounds, deep, replays, context):
     yield "edit-warm", None, edit, exact(expected)
     tool_options = {"tools": TOOLS, "tool_choice": "auto"}
     prompt = "Call the read tool once for fixture.txt. Do not invent its contents."
-    yield "tool-call", None, request_body(user(prompt), 128, tool_options), ("read-fixture-once", tool_call_failure)
+    yield "tool-call", None, request_body(user(prompt), 128, tool_options), tool_expectation({"name": "read", "arguments": {"path": "fixture.txt"}})
     messages = tool_history("The exact fixture value is BB-CHECK-4821.")
     messages[0]["content"] = "Read fixture.txt and return its exact value only. If the tool already returned the value, answer using that result."
     yield "tool-result", None, request_body(messages, 128, tool_options), exact("BB-CHECK-4821")
@@ -215,20 +228,47 @@ def cases(rounds, deep, replays, context):
         marker = "KALIN-437-BRAVO"
         yield "recall-196k", None, request_body(user(recall_case(DEEP_ROWS, marker)), 32), exact(marker)
     for i, case in enumerate(replays, 1):
-        yield "replay", i, request_body(case["messages"], case["max_tokens"]), exact(case["expected_text"])
+        options = {"tools": case["tools"], "tool_choice": "auto"} if "tools" in case else None
+        check = exact(case["expected_text"]) if "expected_text" in case else tool_expectation(case["expected_tool_call"])
+        yield "replay", i, request_body(case["messages"], case["max_tokens"], options), check
 
 def load_replays(path, context):
-    replay = json.loads(path.read_text(encoding="utf-8"))
+    replay = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_keys)
     if not isinstance(replay, list) or not replay:
         raise ValueError("Replay must be a non-empty JSON array")
     for i, case in enumerate(replay, 1):
-        if not isinstance(case, dict) or set(case) != {"messages", "max_tokens", "expected_text"}:
-            raise ValueError(f"Replay {i} must have messages, max_tokens and expected_text")
-        messages, limit, expected = case["messages"], case["max_tokens"], case["expected_text"]
+        required = {"messages", "max_tokens"}
+        outcomes = {"expected_text", "expected_tool_call"}
+        if (not isinstance(case, dict) or not required <= case.keys() or len(outcomes & case.keys()) != 1
+                or case.keys() - (required | outcomes | {"tools"})):
+            raise ValueError(f"Replay {i} needs messages, max_tokens and exactly one expected answer")
+        messages, limit = case["messages"], case["max_tokens"]
         if not isinstance(messages, list) or not messages or not all(isinstance(item, dict) for item in messages):
             raise ValueError(f"Replay {i} needs a non-empty list of message objects")
-        if type(limit) is not int or not 1 <= limit < context or not isinstance(expected, str) or not expected.strip():
-            raise ValueError(f"Replay {i} needs a positive output limit and non-empty expected text")
+        if type(limit) is not int or not 1 <= limit < context:
+            raise ValueError(f"Replay {i} needs a positive output limit smaller than the context")
+        names = set()
+        if "tools" in case:
+            tools = case["tools"]
+            if not isinstance(tools, list) or not tools:
+                raise ValueError(f"Replay {i} needs a non-empty tools list")
+            for tool in tools:
+                function = tool.get("function") if isinstance(tool, dict) and tool.get("type") == "function" else None
+                name = function.get("name") if isinstance(function, dict) else None
+                if not isinstance(name, str) or not name.strip() or name in names:
+                    raise ValueError(f"Replay {i} needs uniquely named function tools")
+                names.add(name)
+        if "expected_text" in case:
+            expected = case["expected_text"]
+            if not isinstance(expected, str) or not expected.strip():
+                raise ValueError(f"Replay {i} needs non-empty expected text")
+        else:
+            expected = case["expected_tool_call"]
+            if (not isinstance(expected, dict) or set(expected) != {"name", "arguments"}
+                    or not isinstance(expected["name"], str) or expected["name"] not in names
+                    or not isinstance(expected["arguments"], dict)):
+                raise ValueError(f"Replay {i} needs a declared expected tool name and an arguments object")
+        canonical(case)
     return replay
 
 
@@ -307,7 +347,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--deep", action="store_true")
     parser.add_argument("--guard", action="store_true", help="Also test Seppia's repeated-tool-call guard.")
-    parser.add_argument("--replay", type=Path, help="Local JSON cases with expected answers.")
+    parser.add_argument("--replay", type=Path, action="append", default=[], help="Local JSON cases with expected text or tool calls. Repeat to combine files.")
     args = parser.parse_args()
     engine = args.engine or ("strata" if args.profile == "strata" else "seppia")
     endpoint = urlsplit(args.base)
@@ -324,7 +364,7 @@ def main():
     if args.expect_drafter and engine != "seppia":
         parser.error("--expect-drafter is specific to Seppia")
     try:
-        replays = load_replays(args.replay, args.context) if args.replay else []
+        replays = [case for path in args.replay for case in load_replays(path, args.context)]
         suite = list(cases(args.rounds, args.deep, replays, args.context))
         with args.log.open("x", encoding="utf-8") as log:
             def note(row):

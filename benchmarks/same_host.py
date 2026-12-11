@@ -111,7 +111,8 @@ def input_fingerprint(args, gpu):
     for _, source, _, extras in PROFILES:
         paths.extend(REPO / source / file for file in (*LAUNCH_FILES, *extras))
     files = {path.relative_to(REPO).as_posix(): file_hash(path) for path in paths}
-    replay_hash = file_hash(args.replay) if args.replay else None
+    replay_hashes = [file_hash(path) for path in args.replay]
+    replay_hash = replay_hashes if len(replay_hashes) > 1 else next(iter(replay_hashes), None)
     return {"schema": 1, **gpu, "context": CONTEXT, "drafting": args.drafting,
             "sources": files, "replay_sha256": replay_hash}
 
@@ -169,8 +170,8 @@ def run_profile(workspace, profile, source, port, extras, args, manifest, attemp
                  "--engine", profile, "--context", str(CONTEXT), "--deep", "--timeout", "300"]
         if profile == "seppia":
             bench += ["--expect-drafter", "none" if drafting == "off" else drafting]
-        if args.replay:
-            bench += ["--replay", str(args.replay)]
+        for replay in args.replay:
+            bench += ["--replay", str(replay)]
         with measure_stage(workspace, manifest, attempt, "benchmark"):
             with process_group(bench, engine) as measurement:
                 check_status(bench, measurement)
@@ -247,15 +248,15 @@ def main():
     parser.add_argument("--resume", type=Path, help="Continue an existing rentgpu-ab-* run on the same host.")
     parser.add_argument("--drafting", choices=("dflash2", "off", "compare"), default="dflash2",
                         help="Compare adds a third run with Seppia drafting disabled.")
-    parser.add_argument("--replay", type=Path)
+    parser.add_argument("--replay", type=Path, action="append", default=[], help="Replay file. Repeat to combine files in order.")
     parser.add_argument("--min-speedup", type=float, default=2)
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not math.isfinite(args.min_speedup) or args.min_speedup <= 0:
         parser.error("Use a dedicated Linux host and a positive speedup target.")
     try:
-        if args.replay:
-            args.replay = args.replay.resolve(strict=True)
-            load_replays(args.replay, CONTEXT)
+        args.replay = [path.resolve(strict=True) for path in args.replay]
+        for replay in args.replay:
+            load_replays(replay, CONTEXT)
         inputs = input_fingerprint(args, gpu_snapshot())
         wait_gpu_idle(timeout=0)
         workspace = (args.resume.resolve(strict=True) if args.resume else

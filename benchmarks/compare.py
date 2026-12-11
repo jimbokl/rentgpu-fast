@@ -56,6 +56,8 @@ def compare(baseline, candidate, target):
         if old["correct"] is None:
             continue
         name = f"{old['kind']} #{old['repeat']}" if old["repeat"] is not None else old["kind"]
+        if old["kind"] == "replay" and old["check"].startswith("tool:"):
+            name += " (инструмент)"
         if not new["correct"]:
             failed.append(name)
         for sample in (old, new):
@@ -73,19 +75,28 @@ def compare(baseline, candidate, target):
         for name, row in diagnostics:
             print(f"| {name} | {row['profile']} | {row['quality_failure']} | {row['finish']} | "
                   f"{row['generated']} / {row['requested_output_tokens']} | {row['text_chars']} / {row['reasoning_chars']} |")
+        exact_fences = [f"{name} · {row['profile']}" for name, row in diagnostics if row["quality_failure"] == "markdown-fence"]
+        if exact_fences:
+            print("\nТочное содержимое внутри Markdown-ограждения: " + ", ".join(exact_fences))
 
     target_speedup = overall
     replays = [(old, new) for old, new in zip(before, after) if old["kind"] == "replay"]
     if replays:
         target_speedup = None
-        if all(old["correct"] and new["correct"] for old, new in replays):
-            baseline_time = sum(old["wall_s"] for old, _ in replays)
-            candidate_time = sum(new["wall_s"] for _, new in replays)
+        matched = [(old, new) for old, new in replays if old["correct"] and new["correct"]]
+        if matched:
+            baseline_time = sum(old["wall_s"] for old, _ in matched)
+            candidate_time = sum(new["wall_s"] for _, new in matched)
             if not (math.isfinite(baseline_time) and math.isfinite(candidate_time) and baseline_time > 0 and candidate_time > 0):
                 raise ValueError("Для сравнения рабочих запросов нужно положительное измеренное время обоих прогонов.")
-            target_speedup = baseline_time / candidate_time
-            print(f"\nРабочие запросы ({len(replays)}), полное время: {baseline_time:.2f} → {candidate_time:.2f} с, {target_speedup:.2f}×.")
-        else:
+            matched_speedup = baseline_time / candidate_time
+            if len(matched) == len(replays):
+                target_speedup = matched_speedup
+                title = f"Рабочие запросы ({len(replays)})"
+            else:
+                title = f"Запросы с точным ответом у обеих сборок ({len(matched)} из {len(replays)})"
+            print(f"\n{title}, полное время: {baseline_time:.2f} → {candidate_time:.2f} с, {matched_speedup:.2f}×.")
+        if target_speedup is None:
             print("\nДля замера ускорения все рабочие проверки должны пройти на обеих сборках.")
 
     misses_target = target is not None and (target_speedup is None or target_speedup < target)

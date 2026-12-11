@@ -1,0 +1,92 @@
+[
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "In server.ts the rental quote includes draft weights even with drafting turned off. The generation options are in model. Use edit exactly once to include draftBytes only when model.dflash is true. Replace only this line:\n\n    const downloadGb = (weightsBytes + draftBytes) / 1e9;"
+      }
+    ],
+    "max_tokens": 240,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "edit",
+          "description": "Replace an exact excerpt of a file once.",
+          "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "oldText": {"type": "string"}, "newText": {"type": "string"}},
+            "required": ["path", "oldText", "newText"],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_tool_call": {
+      "name": "edit",
+      "arguments": {
+        "path": "server.ts",
+        "oldText": "    const downloadGb = (weightsBytes + draftBytes) / 1e9;",
+        "newText": "    const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;"
+      }
+    }
+  },
+  {
+    "messages": [
+      {"role": "user", "content": "Try the edit once. After the result, reply EDITED if it succeeded or RETRY if it failed. Output only the status and do not call any more tools."},
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_replay_edit_accepted",
+            "type": "function",
+            "function": {"name": "edit", "arguments": "{\"path\":\"server.ts\",\"oldText\":\"(weightsBytes + draftBytes) / 1e9\",\"newText\":\"(weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9\"}"}
+          }
+        ]
+      },
+      {"role": "tool", "tool_call_id": "call_replay_edit_accepted", "content": "Replaced 1 occurrence in server.ts."}
+    ],
+    "max_tokens": 64,
+    "tools": [
+      {
+        "type": "function",
+        "function": {"name": "edit", "description": "Replace an exact excerpt of a file once.", "parameters": {
+          "type": "object",
+          "properties": {"path": {"type": "string"}, "oldText": {"type": "string"}, "newText": {"type": "string"}},
+          "required": ["path", "oldText", "newText"], "additionalProperties": false
+        }}
+      }
+    ],
+    "expected_text": "EDITED"
+  },
+  {
+    "messages": [
+      {"role": "user", "content": "Try the edit once. After the result, reply EDITED if it succeeded or RETRY if it failed. Output only the status and do not call any more tools."},
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_replay_edit_rejected",
+            "type": "function",
+            "function": {"name": "edit", "arguments": "{\"path\":\"server.ts\",\"oldText\":\"(weightsBytes + draftBytes) / 1e9\",\"newText\":\"(weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9\"}"}
+          }
+        ]
+      },
+      {"role": "tool", "tool_call_id": "call_replay_edit_rejected", "content": "No exact match found in server.ts. No files changed."}
+    ],
+    "max_tokens": 64,
+    "tools": [
+      {
+        "type": "function",
+        "function": {"name": "edit", "description": "Replace an exact excerpt of a file once.", "parameters": {
+          "type": "object",
+          "properties": {"path": {"type": "string"}, "oldText": {"type": "string"}, "newText": {"type": "string"}},
+          "required": ["path", "oldText", "newText"], "additionalProperties": false
+        }}
+      }
+    ],
+    "expected_text": "RETRY"
+  }
+]

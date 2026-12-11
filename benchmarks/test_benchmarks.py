@@ -12,16 +12,17 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from run import MODEL, exact
-from same_host import benchmark_profiles, measure_stage, process_group, report, wait_ready
+from run import MODEL, exact, load_replays, tool_expectation
+from same_host import benchmark_profiles, input_fingerprint, measure_stage, process_group, report, wait_ready
 
 
 ROOT = Path(__file__).resolve().parent
 FENCE = chr(96) * 3
+EDIT_TOOL = {"type": "function", "function": {"name": "edit", "parameters": {"type": "object"}}}
 
 
 @contextlib.contextmanager
-def fixture(engine, bad_quality=False, context=204800, drafter="dflash2"):
+def fixture(engine, bad_quality=False, context=204800, drafter="dflash2", fenced_edit=False):
     class Fixture(BaseHTTPRequestHandler):
         last = None
         requests = []
@@ -61,6 +62,8 @@ def fixture(engine, bad_quality=False, context=204800, drafter="dflash2"):
                 code = prompt.split(FENCE + "python\n")[1].removesuffix(FENCE).replace("row_037 = 108047", "row_037 = 712345")
                 if bad_quality:
                     code = code.replace("# inventory count 037", "# altered comment")
+                if fenced_edit:
+                    code = f"{FENCE}python\n{code}{FENCE}"
                 chunks = [{"content": code}]
             elif "Call the read tool" in prompt:
                 chunks = [{"tool_calls": [{"index": 0, "function": {"name": "read", "arguments": '{"path"'}}]},
@@ -76,6 +79,11 @@ def fixture(engine, bad_quality=False, context=204800, drafter="dflash2"):
                 total = 195305
             elif "private fixture" in prompt:
                 chunks = [{"content": "expected replay answer"}]
+            elif "private edit" in prompt:
+                target = '"private-file.txt"' if engine == "strata" else '"other-file.txt"'
+                chunks = [{"tool_calls": [{"index": 0, "function": {"name": "edit", "arguments": '{"path":'}}]},
+                          {"tool_calls": [{"index": 0, "function": {"arguments": target + '}'}}]}]
+                finish = "tool_calls"
             else:
                 chunks = [{"content": "Synthetic long output."}]
                 finish = "length"
@@ -125,6 +133,56 @@ class BenchmarksTest(unittest.TestCase):
             self.assertEqual(requests, [])
             result = self.cli("run.py", "seppia-off", base, Path(output) / "correct.jsonl", "--expect-drafter", "none")
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_paired_agent_replay_requires_the_expected_edit_arguments(self):
+        with tempfile.TemporaryDirectory() as output:
+            path = Path(output)
+            text = path / "text.json"
+            text.write_text(json.dumps([{"messages": [{"role": "user", "content": "private fixture"}],
+                                         "max_tokens": 32, "expected_text": "expected replay answer"}]))
+            edit = path / "edit.json"
+            edit.write_text(json.dumps([{"messages": [{"role": "user", "content": "private edit"}], "max_tokens": 64,
+                                         "tools": [EDIT_TOOL], "expected_tool_call": {"name": "edit", "arguments": {"path": "private-file.txt"}}}]))
+            baseline, candidate = path / "baseline.jsonl", path / "candidate.jsonl"
+            settings = ("--rounds", "1", "--replay", text, "--replay", edit)
+            with fixture("strata") as (base, a), fixture("seppia", fenced_edit=True) as (variant, b):
+                result = self.cli("run.py", "strata", base, baseline, *settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self.cli("run.py", "seppia", variant, candidate, *settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(a, b)
+            self.assertEqual(a[-2]["messages"][0]["content"], "private fixture")
+            self.assertEqual(a[-1]["tools"], [EDIT_TOOL])
+            self.assertEqual(a[-1]["tool_choice"], "auto")
+            self.assertNotIn("expected_tool_call", a[-1])
+            old = [row for row in map(json.loads, baseline.read_text().splitlines()) if row["kind"] == "replay"]
+            self.assertTrue(old[-1]["correct"])
+            report = self.cli("compare.py", baseline, candidate, "--min-speedup", "2")
+            self.assertEqual(report.returncode, 1, report.stderr)
+            self.assertIn("| replay #2 (инструмент) | OK | Ошибка |", report.stdout)
+            self.assertIn("different-tool-arguments", report.stdout)
+            self.assertIn("Точное содержимое внутри Markdown-ограждения: edit-cold · seppia, edit-warm · seppia", report.stdout)
+            self.assertIn("Запросы с точным ответом у обеих сборок (1 из 2)", report.stdout)
+            self.assertIn("Цель 2× по рабочим запросам не подтверждена", report.stdout)
+            for value in ("private edit", "private-file.txt", "other-file.txt"):
+                self.assertNotIn(value, candidate.read_text())
+
+    def test_exact_tool_args_reject_duplicate_keys_and_invalid_json(self):
+        _, check = tool_expectation({"name": "edit", "arguments": {"path": "fixture.txt", "count": 1}})
+        for args, failure in ((r'{"count":1,"path":"fixture.txt"}', None),
+                              (r'{"path":"wrong.txt","path":"fixture.txt","count":1}', "invalid-tool-json"),
+                              (r'{"path":"fixture.txt","count":NaN}', "invalid-tool-json"),
+                              (r'{"path":"fixture.txt","count":true}', "different-tool-arguments")):
+            with self.subTest(failure=failure):
+                self.assertEqual(check({"finish_reason": "tool_calls", "tool_calls": [{"name": "edit", "arguments": args}]}), failure)
+
+    def test_published_agent_cases_include_confirmation_and_failure(self):
+        cases = load_replays(ROOT / "coding-tool-replay.json", 204800)
+        self.assertEqual(cases[0]["expected_tool_call"]["name"], "edit")
+        self.assertEqual([case["expected_text"] for case in cases[1:]], ["EDITED", "RETRY"])
+        for case in cases[1:]:
+            request, result = case["messages"][-2:]
+            self.assertEqual(request["tool_calls"][0]["id"], result["tool_call_id"])
 
     def test_strata_million_context_runs_a_three_position_check(self):
         with tempfile.TemporaryDirectory() as output, fixture("strata", context=1048576) as (base, requests):
@@ -212,6 +270,17 @@ class BenchmarksTest(unittest.TestCase):
 
 
 class SameHostTests(unittest.TestCase):
+    def test_multiple_replay_files_are_fingerprinted_in_order(self):
+        with tempfile.TemporaryDirectory() as output:
+            first = Path(output) / "first.json"
+            second = Path(output) / "second.json"
+            first.write_text("first")
+            second.write_text("second")
+            def fingerprint(*files):
+                return input_fingerprint(SimpleNamespace(replay=files, drafting="dflash2"), {})["replay_sha256"]
+            self.assertEqual(fingerprint(first, second), [fingerprint(first), fingerprint(second)])
+            self.assertNotEqual(fingerprint(first, second), fingerprint(second, first))
+
     def test_report_compares_each_variant_to_strata_and_isolates_drafting(self):
         with patch("same_host.load_benchmark", side_effect=lambda path: path), patch("same_host.compare") as compare:
             compare.side_effect = [True, False, True]
