@@ -1,6 +1,6 @@
-import { createServer, request, type ClientRequest } from "node:http";
+import { createServer, request, type ClientRequest, type IncomingMessage } from "node:http";
 import { pipeline } from "node:stream";
-import { applyGeneration, defaultGeneration, seppiaDflashProfile, type EngineProfile, type Generation } from "./generation.ts";
+import { applyGeneration, defaultAgentLimit, defaultGeneration, seppiaDflashProfile, type AgentLimit, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
 import { recoverToolLoop } from "./tool-loop.ts";
 
@@ -12,10 +12,13 @@ const maxChatBytes = 32 * 1024 * 1024;
 const streamPauseMs = 8000;
 const seppiaPrefix = `/${seppiaDflashProfile}`;
 const transientConnectionErrors = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"]);
-type ActiveRequest = { startedAt: number; outputAt: number | null };
+type ActiveRequest = { startedAt: number; outputAt: number | null; admitted: boolean };
 
 export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
-  const active = new Map<object, ActiveRequest>();
+  const active = new Map<IncomingMessage, ActiveRequest>();
+  const queue = new Map<ActiveRequest, (admitted: boolean) => void>();
+  let agentLimit = defaultAgentLimit;
+  let admitted = 0;
   let lastActivity: number | null = null;
   let accepting = false;
   let activeProfile: EngineProfile = "strata";
@@ -23,6 +26,25 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
   let totals: Inference = emptyInference;
   let epoch = 0;
   let unavailable = "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.";
+
+  function admitRequests() {
+    while (accepting && admitted < agentLimit) {
+      const next = queue.entries().next().value;
+      if (!next) return;
+      const [activity, resume] = next;
+      queue.delete(activity);
+      activity.admitted = true;
+      admitted++;
+      resume(true);
+    }
+  }
+
+  function stopAccepting() {
+    accepting = false;
+    for (const resume of queue.values()) resume(false);
+    queue.clear();
+  }
+
   const server = createServer(async (incoming, outgoing) => {
     if (!accepting) {
       outgoing.writeHead(503, { "Content-Type": "application/json" });
@@ -42,19 +64,46 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
     const headers = { ...incoming.headers, host: `127.0.0.1:${upstreamPort}` };
     delete headers.authorization;
     const currentEpoch = epoch;
-    const activity: ActiveRequest | null = inference ? { startedAt: Date.now(), outputAt: null } : null;
+    const activity: ActiveRequest | null = inference ? { startedAt: Date.now(), outputAt: null, admitted: false } : null;
     if (activity) active.set(incoming, activity);
 
     function finish(failed: boolean, usage: Inference["lastUsage"] = null) {
-      if (!active.delete(incoming) || currentEpoch !== epoch) return;
-      lastActivity = Date.now();
-      totals = {
-        ...totals,
-        requests: totals.requests + 1, failed: totals.failed + Number(failed), reported: totals.reported + Number(usage !== null),
-        inputTokens: totals.inputTokens + (usage?.inputTokens ?? 0), outputTokens: totals.outputTokens + (usage?.outputTokens ?? 0),
-        lastUsage: usage ?? totals.lastUsage,
-        ...(!failed && totals.firstSuccessAt === undefined && { firstSuccessAt: lastActivity }),
-      };
+      if (!activity || !active.delete(incoming)) return;
+      if (activity.admitted) admitted--;
+      else {
+        const resume = queue.get(activity);
+        queue.delete(activity);
+        resume?.(false);
+      }
+      if (currentEpoch === epoch) {
+        lastActivity = Date.now();
+        totals = {
+          ...totals,
+          requests: totals.requests + 1, failed: totals.failed + Number(failed), reported: totals.reported + Number(usage !== null),
+          inputTokens: totals.inputTokens + (usage?.inputTokens ?? 0), outputTokens: totals.outputTokens + (usage?.outputTokens ?? 0),
+          lastUsage: usage ?? totals.lastUsage,
+          ...(!failed && totals.firstSuccessAt === undefined && { firstSuccessAt: lastActivity }),
+        };
+      }
+      admitRequests();
+    }
+
+    let upstream: ClientRequest | undefined;
+    outgoing.on("close", () => {
+      upstream?.destroy();
+      if (!outgoing.writableFinished) finish(true);
+    });
+
+    if (activity && !await new Promise<boolean>(resolve => {
+      queue.set(activity, resolve);
+      admitRequests();
+    })) {
+      if (!outgoing.destroyed) {
+        outgoing.writeHead(503, { "Content-Type": "application/json", Connection: "close" });
+        outgoing.end(JSON.stringify({ error: { message: unavailable } }));
+      }
+      finish(true);
+      return;
     }
 
     let body: Buffer | undefined;
@@ -95,11 +144,6 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       finish(true);
       return;
     }
-    let upstream: ClientRequest | undefined;
-    outgoing.on("close", () => {
-      if (!outgoing.writableFinished) finish(true);
-      upstream?.destroy();
-    });
     if (body === undefined) incoming.on("error", error => upstream?.destroy(error));
 
     function forward(retrying = false) {
@@ -157,8 +201,13 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       const address = server.address();
       return typeof address === "object" && address ? address.port : localPort;
     },
-    close() { server.close(); server.closeAllConnections(); },
-    allow(value: boolean, profile: EngineProfile = "strata") { accepting = value; activeProfile = profile; },
+    close() { stopAccepting(); server.close(); server.closeAllConnections(); },
+    allow(value: boolean, profile: EngineProfile = "strata") {
+      activeProfile = profile;
+      if (value) { accepting = true; admitRequests(); }
+      else stopAccepting();
+    },
+    setAgentLimit(value: AgentLimit) { agentLimit = value; admitRequests(); },
     setUnavailable(message: string) { unavailable = message; },
     arm() { if (lastActivity === null) lastActivity = Date.now(); },
     reset() { lastActivity = null; },
@@ -172,7 +221,7 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
         else paused++;
       }
       const oldestRequestAt = active.values().next().value?.startedAt ?? null;
-      return { active: active.size, streaming, paused, oldestRequestAt, lastActivity };
+      return { active: active.size, queued: queue.size, streaming, paused, oldestRequestAt, lastActivity };
     },
     setGeneration(value: Generation) { generation = value; },
     setInference(value: Inference) { epoch++; totals = value; },

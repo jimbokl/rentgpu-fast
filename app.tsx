@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { contextWindows, engineLabels, engineSchema, longStrataContext, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
+import { agentLimitSchema, agentLimits, contextWindows, engineLabels, engineSchema, longStrataContext, seppiaDflashProfile, supportsContext, withContext, type AgentLimit, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import { pendingCommand } from "./thread-activity";
@@ -25,7 +25,8 @@ const descriptions: Record<Status["phase"], string> = {
 function liveStage(status: Status) {
   if (status.requestActivity.streaming > 0) return { panel: "GPU отправляет ответ", header: "GPU · ответ" };
   if (status.requestActivity.paused > 0) return { panel: "Пауза в потоке ответа", header: "GPU · пауза" };
-  if (status.active > 0) return { panel: "Ожидаем первый токен", header: "GPU · первый токен" };
+  if (status.active > status.requestActivity.queued) return { panel: "Ожидаем первый токен", header: "GPU · первый токен" };
+  if (status.requestActivity.queued > 0) return { panel: "Запросы в очереди", header: "GPU · очередь" };
   return { panel: descriptions.ready, header: "GPU · ждёт запрос" };
 }
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -127,7 +128,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [draft, setDraft] = useState<Generation | null>(null);
   const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_engine" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_engine" | "set_gpu" | "set_provider" | "set_plan" | "set_agent_limit" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
@@ -141,7 +142,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     setPreflight(null);
     setComparison(null);
   }
-  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | EngineProfile | GpuModel | RentalProviderId) {
+  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | AgentLimit | EngineProfile | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
@@ -176,7 +177,13 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       }
       if (action === "set_context") {
         clearQuotes();
-        if (typeof value === "number") setStatus(await rpc.call("set_context", value));
+        const context = contextWindows.find(limit => limit === value);
+        if (context !== undefined) setStatus(await rpc.call("set_context", context));
+        return;
+      }
+      if (action === "set_agent_limit") {
+        const limit = agentLimitSchema.safeParse(value);
+        if (limit.success) setStatus(await rpc.call("set_agent_limit", limit.data));
         return;
       }
       if (action === "set_gpu") {
@@ -227,7 +234,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const formatMoney = currencyFormats[status?.currency ?? "RUB"];
   const balanceTime = status?.balanceCheckedAt == null ? null : balanceDate.format(status.balanceCheckedAt);
   const requests = status?.requestActivity;
-  const waiting = status && requests ? status.active - requests.streaming - requests.paused : 0;
+  const waiting = status && requests ? status.active - requests.queued - requests.streaming - requests.paused : 0;
   const live = status?.phase === "ready" ? liveStage(status) : null;
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : live?.panel ?? (status ? descriptions[status.phase] : "Проверяем аренду");
   return <section className={`rentgpu-panel${compact ? " rentgpu-panel--compact" : ""}`}>
@@ -239,6 +246,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           waiting > 0 && `Ждут первый токен · ${tokens.format(waiting)}`,
           requests.streaming > 0 && `Получают ответ · ${tokens.format(requests.streaming)}`,
           requests.paused > 0 && `Пауза в ответе · ${tokens.format(requests.paused)}`,
+          requests.queued > 0 && `В очереди · ${tokens.format(requests.queued)}`,
         ].filter(Boolean).join(" / ")}
         <span className="rentgpu-activity-timer" aria-label="Время с начала самого раннего открытого запроса">{countdown(now, requests.oldestRequestAt)}</span>
       </p>}
@@ -321,6 +329,14 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
       </div>}
+      <label className="rentgpu-field">Параллельные запросы агентов
+        <span className="rentgpu-select"><select className={control} value={status.agentLimit} disabled={Boolean(busy)} onChange={event => {
+          const limit = agentLimitSchema.safeParse(Number(event.target.value));
+          if (limit.success && limit.data !== status.agentLimit) void act("set_agent_limit", limit.data);
+        }}>
+          {agentLimits.map(limit => <option key={limit} value={limit}>{limit}</option>)}
+        </select><Icon name="ChevronDown" aria-hidden="true" /></span>
+      </label>
     </div>}
     {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
     {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна больше 200K выберите Strata или Seppia · DFlash2.</p>}
@@ -494,8 +510,9 @@ export default definePluginApp(app => {
       const timedWait = command?.waitUntil != null && command.waitUntil > now;
       const label = command ? (timedWait ? "Агент · таймер" : "Агент · команда")
         : status?.phase === "ready" ? liveStage(status).header : status?.phase === "stopping" ? "GPU · остановка" : status?.phase === "off" ? "GPU · выключена" : status?.phase === "benchmark" ? "GPU · замер" : status?.phase === "reconnecting" ? "GPU · соединение" : status ? "GPU · загрузка" : "RentGPU Fast";
+      const queued = status?.requestActivity.queued ?? 0;
       const detail = command ? (timedWait ? `Ожидание в shell · ещё ${countdown(command.waitUntil!, now)}`
-        : `Команда в работе · ${countdown(now, command.startedAt)}`) : undefined;
+        : `Команда в работе · ${countdown(now, command.startedAt)}`) : queued ? `Запросов в очереди · ${tokens.format(queued)}` : undefined;
       return { label, detail, icon: "Timer", run() {
         if (!experimental_panel.toggleTab({ tab: rentalTab })) navigate.toPluginPanel("session");
       } };

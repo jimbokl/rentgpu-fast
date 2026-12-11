@@ -11,6 +11,10 @@ export const engineLabels: Record<EngineProfile, string> = {
 };
 export const contextWindows = [32768, 65536, 131072, 204800, 409600, longStrataContext] as const;
 export const seppiaContextSchema = z.literal([204800, 409600, longStrataContext]);
+export const agentLimits = [1, 2, 3] as const;
+export const agentLimitSchema = z.literal(agentLimits);
+export type AgentLimit = z.infer<typeof agentLimitSchema>;
+export const defaultAgentLimit: AgentLimit = 3;
 export const generationSchema = z.object({
   context: z.literal(contextWindows),
   maxOutput: z.number().int().min(128).max(32768),

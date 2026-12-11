@@ -18,9 +18,10 @@ mock.module("node:timers/promises", { namedExports: { setTimeout: (_ms, _value, 
 mock.module(new URL("../model-proxy.ts", import.meta.url), {
   namedExports: { modelPort: 18098, tunnelPort: 18198, modelProxy: () => ({
     listen: async () => {}, close() {}, allow(value) { state.accepting = value; }, setUnavailable() {},
+    setAgentLimit(value) { state.agentLimit = value; },
     setGeneration(value) { state.generation = value; }, setInference(value) { state.inference = value; }, inference() { return state.inference; },
     arm() { state.lastActivity ??= Date.now(); }, reset() { state.lastActivity = null; },
-    activity() { return { active: state.active, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity: state.lastActivity }; },
+    activity() { return { active: state.active, queued: 0, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity: state.lastActivity }; },
   }) },
 });
 
@@ -572,6 +573,30 @@ test("launches the 1M context on Strata and blocks an incompatible engine before
   state.healthContext = long.context;
   await tick();
   assert.equal(actions.status().phase, "ready");
+});
+
+test("saves the agent limit while a 400K Seppia rental is active", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  assert.equal(actions.status().agentLimit, 3);
+  assert.equal(state.agentLimit, 3);
+  await actions.set_engine("seppia-dflash2");
+  await actions.set_context(409600);
+  await actions.start(null);
+  state.drafter = "dflash2";
+  state.healthContext = 409600;
+  await tick();
+  await tick();
+  assert.equal(actions.status().phase, "ready");
+  state.active = 2;
+  const rental = memory.get("managed-rental");
+  const status = await actions.set_agent_limit(1);
+  assert.equal(status.agentLimit, 1);
+  assert.equal(status.active, 2);
+  assert.equal(status.generation.context, 409600);
+  assert.equal(state.agentLimit, 1);
+  assert.equal(memory.get("agent-limit"), 1);
+  assert.deepEqual(memory.get("managed-rental"), rental);
+  assert.deepEqual(state.releases, []);
 });
 
 test("keeps the Seppia profile separate and waits for active DFlash2 at 200K", async t => {

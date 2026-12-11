@@ -45,7 +45,7 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   assert.equal(received[2].body.max_tokens, 2048);
   const lastActivity = proxy.activity().lastActivity;
   await (await fetch(`${base}/v1/models`)).text();
-  assert.deepEqual(proxy.activity(), { active: 0, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity });
+  assert.deepEqual(proxy.activity(), { active: 0, queued: 0, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity });
   assert.deepEqual(proxy.inference(), { requests: 3, failed: 1, reported: 2, inputTokens: 31, outputTokens: 7, lastUsage: { inputTokens: 19, outputTokens: 3 }, firstSuccessAt });
   proxy.setInference(emptyInference);
   assert.equal(proxy.inference().requests, 0);
@@ -112,6 +112,67 @@ test("tracks a model request before and during output, ignoring SSE heartbeats a
   assert.equal(proxy.activity().active, 0);
   assert.equal(proxy.activity().streaming, 0);
   assert.equal(proxy.inference().outputTokens, 2);
+});
+
+test("queues agents in order and applies a new limit without interrupting responses", async t => {
+  const received = new Map();
+  const upstream = createServer((request, response) => {
+    request.resume();
+    received.set(request.url.split("=")[1], response);
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const port = await proxy.listen();
+  proxy.allow(true, "seppia-dflash2");
+  proxy.setAgentLimit(1);
+  const send = (id, signal) => fetch(`http://127.0.0.1:${port}/v1/chat/completions?case=${id}`, {
+    method: "POST", body: JSON.stringify({ messages: [] }), signal,
+  });
+  const until = async predicate => {
+    const deadline = Date.now() + 2000;
+    while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(predicate(), "Expected the request queue to advance");
+  };
+  const done = async (id, pending) => {
+    received.get(id).end("{}");
+    const response = await pending;
+    assert.equal(response.status, 200);
+    await response.text();
+  };
+
+  const first = send("first");
+  await until(() => received.has("first"));
+  const cancellation = new AbortController();
+  const cancelled = assert.rejects(send("cancelled", cancellation.signal), { name: "AbortError" });
+  await until(() => proxy.activity().queued === 1);
+  const next = send("next");
+  await until(() => proxy.activity().queued === 2);
+  const last = send("last");
+  await until(() => proxy.activity().queued === 3);
+  assert.equal(proxy.activity().active, 4);
+  assert.deepEqual([...received.keys()], ["first"]);
+  cancellation.abort();
+  await cancelled;
+  await until(() => proxy.activity().queued === 2);
+
+  proxy.setAgentLimit(2);
+  await until(() => received.has("next"));
+  proxy.setAgentLimit(1);
+  await done("first", first);
+  await until(() => proxy.activity().active === 2);
+  assert.equal(proxy.activity().queued, 1);
+  assert.deepEqual([...received.keys()], ["first", "next"]);
+  await done("next", next);
+  await until(() => received.has("last"));
+
+  const pendingStop = send("pending-stop");
+  await until(() => proxy.activity().queued === 1);
+  proxy.allow(false);
+  assert.equal((await pendingStop).status, 503);
+  await done("last", last);
+  assert.deepEqual([...received.keys()], ["first", "next", "last"]);
+  assert.equal(proxy.activity().active, 0);
 });
 
 test("reports the open command and sleep timer for this chat", () => {

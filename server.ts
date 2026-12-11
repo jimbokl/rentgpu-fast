@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { contextWindows, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
+import { agentLimitSchema, contextWindows, defaultAgentLimit, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySchema, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
@@ -45,6 +45,7 @@ const receiptsKey = "rental-receipts";
 const maxReceipts = 50;
 const optionsKey = "generation-options";
 const seppiaContextKey = "seppia-context";
+const agentLimitKey = "agent-limit";
 const engineKey = "engine-profile";
 const gpuModelKey = "gpu-model";
 const providerKey = "rental-provider";
@@ -129,7 +130,7 @@ const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), selectedEngine: engineSchema, canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
-  generation: generationSchema, nextContext: z.literal(contextWindows), inference: inferenceSchema,
+  generation: generationSchema, nextContext: z.literal(contextWindows), agentLimit: agentLimitSchema, inference: inferenceSchema,
   requestActivity: requestActivitySchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
@@ -153,6 +154,7 @@ export const rpcContract = defineRpcContract({
   set_engine: { input: engineSchema, output: statusSchema },
   set_plan: { input: rentalPlanSchema, output: statusSchema },
   set_context: { input: z.literal(contextWindows), output: statusSchema },
+  set_agent_limit: { input: agentLimitSchema, output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
   compare_providers: { input: z.null().or(comparisonOptions), output: comparisonSchema },
@@ -289,6 +291,8 @@ export default async function plugin(bb: BbPluginApi) {
   const tokenFor = (provider: RentalProviderId) => provider === "vast" ? credentials.vastApiKey : credentials.apiToken;
   const token = () => tokenFor(providerId());
   const proxy = modelProxy();
+  let agentLimit = agentLimitSchema.safeParse(await bb.storage.kv.get(agentLimitKey)).data ?? defaultAgentLimit;
+  proxy.setAgentLimit(agentLimit);
   proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : selectedGeneration()));
   const savedMeter = meterSchema.safeParse(await bb.storage.kv.get(meterKey)).data;
   let receipts = z.array(receiptSchema).safeParse(await bb.storage.kv.get(receiptsKey)).data ?? [];
@@ -491,7 +495,7 @@ export default async function plugin(bb: BbPluginApi) {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
       engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
-      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context,
+      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context, agentLimit,
       inference: proxy.inference(), requestActivity: activity, gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
@@ -1026,6 +1030,12 @@ export default async function plugin(bb: BbPluginApi) {
       await bb.storage.kv.set(seppiaContextKey, next.data);
       seppiaContext = next.data;
       if (!rental && !legacyId) proxy.setGeneration(model);
+      message = null;
+    }),
+    set_agent_limit: limit => safely(async () => {
+      await bb.storage.kv.set(agentLimitKey, limit);
+      agentLimit = limit;
+      proxy.setAgentLimit(limit);
       message = null;
     }),
     generation: value => safely(() => saveGeneration(value)),

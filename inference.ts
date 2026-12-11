@@ -23,7 +23,7 @@ export const inferenceSchema = z.object({ requests: count, failed: count, report
 export type Inference = z.infer<typeof inferenceSchema>;
 export const emptyInference: Inference = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputTokens: 0, lastUsage: null };
 export const requestActivitySchema = z.object({
-  streaming: count, paused: count, oldestRequestAt: z.number().nonnegative().nullable(),
+  queued: count, streaming: count, paused: count, oldestRequestAt: z.number().nonnegative().nullable(),
 });
 
 export function usageReader(stream: boolean, onOutput?: () => void) {

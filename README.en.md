@@ -18,6 +18,8 @@ cd rentgpu-fast
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
+The **Параллельные запросы агентов** setting limits concurrent model requests to 1, 2, or 3 (the default). Extra requests wait in order. You can change the limit during a rental. [RTX 4090 context and Pi concurrency results](benchmarks/vast-seppia-matrix-2026-12-11.md)
+
 Use **План спринтов** to set work time, setup time, and sessions per week. The quote ranks offers by GPU and disk for the planned session, including transfer for about 30.88 GB of model weights at every cold start. Enabling DFlash2 adds 0.79 GB of draft weights. The monthly estimate uses 52 weeks per year. Additional downloads may cost extra. The plugin rechecks the catalog and first-hour budget on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
 Before adding account credentials, click **Сравнить провайдеров** to compare Teraferma and Vast.ai offers in rubles. Set your effective exchange rate, including funding fees, in **План спринтов**. The terminal equivalent is `bb plugin rpc call tera-qwen-slot compare_providers --json`.
