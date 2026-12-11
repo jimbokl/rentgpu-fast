@@ -9,11 +9,13 @@ export const tunnelPort = 18198;
 const inferencePath = /^\/(?:v1\/)?(?:chat\/completions|completions|responses|embeddings|completion)\/?$/;
 const chatPath = /^\/(?:v1\/)?chat\/completions\/?$/;
 const maxChatBytes = 32 * 1024 * 1024;
+const streamPauseMs = 8000;
 const seppiaPrefix = `/${seppiaDflashProfile}`;
 const transientConnectionErrors = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"]);
+type ActiveRequest = { startedAt: number; outputAt: number | null };
 
 export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
-  const active = new Set<object>();
+  const active = new Map<object, ActiveRequest>();
   let lastActivity: number | null = null;
   let accepting = false;
   let activeProfile: EngineProfile = "strata";
@@ -40,7 +42,8 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
     const headers = { ...incoming.headers, host: `127.0.0.1:${upstreamPort}` };
     delete headers.authorization;
     const currentEpoch = epoch;
-    if (inference) active.add(incoming);
+    const activity: ActiveRequest | null = inference ? { startedAt: Date.now(), outputAt: null } : null;
+    if (activity) active.set(incoming, activity);
 
     function finish(failed: boolean, usage: Inference["lastUsage"] = null) {
       if (!active.delete(incoming) || currentEpoch !== epoch) return;
@@ -128,7 +131,10 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       attempt.once("response", response => {
         const status = response.statusCode ?? 502;
         const success = status >= 200 && status < 300;
-        const reader = inference && success ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
+        const reader = activity && success ? usageReader(
+          response.headers["content-type"]?.startsWith("text/event-stream") === true,
+          () => { activity.outputAt = Date.now(); },
+        ) : null;
         if (reader) response.on("data", chunk => reader.write(chunk));
         outgoing.writeHead(status, response.headers);
         pipeline(response, outgoing, error => {
@@ -156,7 +162,18 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
     setUnavailable(message: string) { unavailable = message; },
     arm() { if (lastActivity === null) lastActivity = Date.now(); },
     reset() { lastActivity = null; },
-    activity() { return { active: active.size, lastActivity }; },
+    activity() {
+      let streaming = 0;
+      let paused = 0;
+      const now = Date.now();
+      for (const { outputAt } of active.values()) {
+        if (outputAt === null) continue;
+        if (now - outputAt < streamPauseMs) streaming++;
+        else paused++;
+      }
+      const oldestRequestAt = active.values().next().value?.startedAt ?? null;
+      return { active: active.size, streaming, paused, oldestRequestAt, lastActivity };
+    },
     setGeneration(value: Generation) { generation = value; },
     setInference(value: Inference) { epoch++; totals = value; },
     inference() { return totals; },

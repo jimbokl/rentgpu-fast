@@ -4,6 +4,7 @@ import test from "node:test";
 import { generationSchema } from "../generation.ts";
 import { emptyInference, readGpu, usageReader } from "../inference.ts";
 import { modelProxy } from "../model-proxy.ts";
+import { pendingCommand } from "../thread-activity.ts";
 
 test("applies the selected limits, relays SSE and counts each request once", async t => {
   const received = [];
@@ -44,7 +45,7 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   assert.equal(received[2].body.max_tokens, 2048);
   const lastActivity = proxy.activity().lastActivity;
   await (await fetch(`${base}/v1/models`)).text();
-  assert.deepEqual(proxy.activity(), { active: 0, lastActivity });
+  assert.deepEqual(proxy.activity(), { active: 0, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity });
   assert.deepEqual(proxy.inference(), { requests: 3, failed: 1, reported: 2, inputTokens: 31, outputTokens: 7, lastUsage: { inputTokens: 19, outputTokens: 3 }, firstSuccessAt });
   proxy.setInference(emptyInference);
   assert.equal(proxy.inference().requests, 0);
@@ -78,6 +79,49 @@ test("retries one reset before response headers without duplicating Pi usage", a
   assert.equal(proxy.inference().requests, 1);
   assert.equal(proxy.inference().failed, 0);
   assert.equal(proxy.inference().outputTokens, 3);
+});
+
+test("tracks a model request before and during output, ignoring SSE heartbeats and role markers", async t => {
+  let upstreamResponse;
+  const upstream = createServer((req, res) => {
+    req.resume();
+    upstreamResponse = res;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(': heartbeat\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const base = `http://127.0.0.1:${await proxy.listen()}/v1/chat/completions`;
+  proxy.allow(true, "seppia-dflash2");
+  const response = await fetch(base, { method: "POST", body: JSON.stringify({ stream: true }) });
+  const stream = response.body.getReader();
+  await stream.read();
+  assert.equal(proxy.activity().active, 1);
+  assert.equal(proxy.activity().streaming, 0);
+  assert.ok(proxy.activity().oldestRequestAt > 0);
+  assert.equal(proxy.inference().requests, 0);
+
+  upstreamResponse.write('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bash"}}]}}]}\n\n');
+  await stream.read();
+  assert.equal(proxy.activity().streaming, 1);
+  assert.equal(proxy.inference().requests, 0);
+
+  upstreamResponse.end('data: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n');
+  while (!(await stream.read()).done) {}
+  assert.equal(proxy.activity().active, 0);
+  assert.equal(proxy.activity().streaming, 0);
+  assert.equal(proxy.inference().outputTokens, 2);
+});
+
+test("reports the open command and sleep timer for this chat", () => {
+  const createdAt = 1234567;
+  const item = { id: "command-1", type: "commandExecution", command: "sleep 480; tail ios-download.log" };
+  const started = { type: "item/started", createdAt, data: { item } };
+  const completed = { ...started, type: "item/completed" };
+  assert.deepEqual(pendingCommand([started]), { startedAt: createdAt, waitUntil: createdAt + 480_000 });
+  assert.equal(pendingCommand([completed, started]), null);
+  assert.equal(pendingCommand([{ type: "turn/completed" }, started]), null);
 });
 
 test("routes the dedicated Pi endpoint only while the matching profile is ready", async t => {

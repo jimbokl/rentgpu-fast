@@ -4,14 +4,29 @@ import { z } from "zod";
 const count = z.number().int().nonnegative();
 const tokenUsage = z.object({ prompt_tokens: count, completion_tokens: count.optional() });
 const responseUsage = z.object({ usage: tokenUsage.optional(), error: z.unknown().optional() });
+const chatDelta = z.object({
+  content: z.string().nullish(), reasoning: z.string().nullish(), reasoning_content: z.string().nullish(),
+  tool_calls: z.array(z.unknown()).nullish(), function_call: z.unknown().optional(),
+});
+const streamOutput = z.object({
+  choices: z.array(z.object({ text: z.string().nullish(), delta: chatDelta.nullish() })).optional(),
+  type: z.string().optional(), delta: z.string().optional(),
+});
+const responseTextEvents = new Set([
+  "response.output_text.delta", "response.function_call_arguments.delta",
+  "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+]);
 const maxTelemetryBytes = 2 * 1024 * 1024;
 
 export const inferenceSchema = z.object({ requests: count, failed: count, reported: count, inputTokens: count, outputTokens: count,
   lastUsage: z.object({ inputTokens: count, outputTokens: count }).nullable(), firstSuccessAt: z.number().nonnegative().optional() });
 export type Inference = z.infer<typeof inferenceSchema>;
 export const emptyInference: Inference = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputTokens: 0, lastUsage: null };
+export const requestActivitySchema = z.object({
+  streaming: count, paused: count, oldestRequestAt: z.number().nonnegative().nullable(),
+});
 
-export function usageReader(stream: boolean) {
+export function usageReader(stream: boolean, onOutput?: () => void) {
   const decoder = new StringDecoder("utf8");
   let pending = "";
   let data: string[] = [];
@@ -22,7 +37,14 @@ export function usageReader(stream: boolean) {
 
   function readPayload(payload: string) {
     try {
-      const parsed = responseUsage.safeParse(JSON.parse(payload));
+      const json: unknown = JSON.parse(payload);
+      if (stream && onOutput) {
+        const output = streamOutput.safeParse(json).data;
+        if (output?.choices?.some(({ text, delta }) => Boolean(text || delta?.content || delta?.reasoning
+          || delta?.reasoning_content || delta?.tool_calls?.length || delta?.function_call))
+          || (output?.delta && responseTextEvents.has(output.type ?? ""))) onOutput();
+      }
+      const parsed = responseUsage.safeParse(json);
       if (!parsed.success) return;
       if (parsed.data.error != null) failed = true;
       const value = parsed.data.usage;

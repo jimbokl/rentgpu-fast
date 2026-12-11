@@ -9,7 +9,7 @@ import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { contextWindows, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
-import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
+import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySchema, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
 import { defaultProvider, defaultRentalPlan, defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
 import { vast } from "./vast.ts";
@@ -129,7 +129,8 @@ const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), selectedEngine: engineSchema, canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
-  generation: generationSchema, nextContext: z.literal(contextWindows), inference: inferenceSchema, gpu: gpuSchema.nullable(),
+  generation: generationSchema, nextContext: z.literal(contextWindows), inference: inferenceSchema,
+  requestActivity: requestActivitySchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping", "benchmark"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   downloadMbps: z.number().positive().nullable(), downloadEtaSeconds: z.number().int().nonnegative().nullable(),
@@ -491,7 +492,7 @@ export default async function plugin(bb: BbPluginApi) {
       engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context,
-      inference: proxy.inference(), gpu: gpuMetrics,
+      inference: proxy.inference(), requestActivity: activity, gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
       download: download ? download.bytes / weightsBytes : null,

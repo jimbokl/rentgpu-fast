@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { definePluginApp, experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { contextWindows, engineLabels, engineSchema, longStrataContext, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
+import { pendingCommand } from "./thread-activity";
 import type { rpcContract } from "./server";
 import "./panel.css";
 
@@ -16,11 +17,17 @@ const descriptions: Record<Status["phase"], string> = {
   starting: "Провайдер запускает сервер",
   restoring: "Рабочая папка восстанавливается",
   loading: "Загрузка модели",
-  ready: "Модель готова",
+  ready: "GPU ждёт запрос",
   reconnecting: "BB восстанавливает SSH-туннель",
   benchmark: "Аренда для сравнительного замера",
   stopping: "Сохраняем рабочую папку и останавливаем сервер",
 };
+function liveStage(status: Status) {
+  if (status.requestActivity.streaming > 0) return { panel: "GPU отправляет ответ", header: "GPU · ответ" };
+  if (status.requestActivity.paused > 0) return { panel: "Пауза в потоке ответа", header: "GPU · пауза" };
+  if (status.active > 0) return { panel: "Ожидаем первый токен", header: "GPU · первый токен" };
+  return { panel: descriptions.ready, header: "GPU · ждёт запрос" };
+}
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const currencyFormats = {
   RUB: new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" }),
@@ -219,11 +226,22 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const providerName = status ? providerProfiles[status.provider].name : "RentGPU Fast";
   const formatMoney = currencyFormats[status?.currency ?? "RUB"];
   const balanceTime = status?.balanceCheckedAt == null ? null : balanceDate.format(status.balanceCheckedAt);
-  const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
+  const requests = status?.requestActivity;
+  const waiting = status && requests ? status.active - requests.streaming - requests.paused : 0;
+  const live = status?.phase === "ready" ? liveStage(status) : null;
+  const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : live?.panel ?? (status ? descriptions[status.phase] : "Проверяем аренду");
   return <section className={`rentgpu-panel${compact ? " rentgpu-panel--compact" : ""}`}>
     <header className="rentgpu-heading">
       <h1>RentGPU Fast</h1>
-      <p role="status" className="rentgpu-status"><span aria-hidden="true" className="rentgpu-status-dot" data-state={status?.ready ? "ready" : status?.phase && status.phase !== "off" ? "busy" : "off"} />{headline}</p>
+      <p role="status" className="rentgpu-status"><span aria-hidden="true" className="rentgpu-status-dot" data-state={status?.ready && (!status.active || requests?.streaming) ? "ready" : status?.phase && status.phase !== "off" ? "busy" : "off"} />{headline}</p>
+      {live && requests && requests.oldestRequestAt != null && <p className="rentgpu-activity">
+        {[
+          waiting > 0 && `Ждут первый токен · ${tokens.format(waiting)}`,
+          requests.streaming > 0 && `Получают ответ · ${tokens.format(requests.streaming)}`,
+          requests.paused > 0 && `Пауза в ответе · ${tokens.format(requests.paused)}`,
+        ].filter(Boolean).join(" / ")}
+        <span className="rentgpu-activity-timer" aria-label="Время с начала самого раннего открытого запроса">{countdown(now, requests.oldestRequestAt)}</span>
+      </p>}
     </header>
     {status?.configured && !status.invalidToken && <section aria-label="Состояние аренды" className="rentgpu-overview">
       <div className="rentgpu-overview-tools">
@@ -410,7 +428,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     {((status?.engine && status.ready) || Boolean(inference?.requests) || gpu) && <section className="mb-4 rounded-md border border-border p-3" aria-label="Счётчик инференса">
       <h2 className="mb-2 text-sm font-medium">Инференс за аренду</h2>
       <dl className="grid grid-cols-2 gap-3 text-sm">
-        <div><dt className="text-muted-foreground">Запросы</dt><dd className="font-mono tabular-nums">{tokens.format(inference?.requests ?? 0)}{inference?.failed ? ` · ${tokens.format(inference.failed)} ошибок` : ""}</dd></div>
+        <div><dt className="text-muted-foreground">Завершённые запросы</dt><dd className="font-mono tabular-nums">{tokens.format(inference?.requests ?? 0)}{inference?.failed ? ` · ${tokens.format(inference.failed)} ошибок` : ""}</dd></div>
         <div><dt className="text-muted-foreground">Вход / выход, токенов</dt><dd className="font-mono tabular-nums">{inference?.reported ? `${tokens.format(inference.inputTokens)} / ${tokens.format(inference.outputTokens)}` : "—"}</dd></div>
         {inference?.lastUsage && status?.engine && <div><dt className="text-muted-foreground">Вход последнего запроса</dt><dd className="font-mono tabular-nums">{tokens.format(inference.lastUsage.inputTokens)} / {tokens.format(status.generation.context)}</dd></div>}
         {gpu?.powerW != null && <div><dt className="text-muted-foreground">Мощность GPU</dt><dd className="font-mono tabular-nums">{money.format(gpu.powerW)} Вт</dd></div>}
@@ -424,7 +442,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     </section>}
     {status?.phase === "off" && status.lastReceipt && <RentalReceipt receipt={status.lastReceipt}
       refresh={busy || needsToken ? null : () => void act("refresh_receipt")} refreshing={busy === "refresh_receipt"} />}
-    <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.phase === "benchmark" && status.deadline != null ? `До остановки стенда ${countdown(status.deadline, now)}` : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Модель обрабатывает запрос. Отсчёт простоя приостановлен." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
+    <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.phase === "benchmark" && status.deadline != null ? `До остановки стенда ${countdown(status.deadline, now)}` : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Отсчёт простоя приостановлен, пока запрос открыт." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
     {status?.hourlyAmount != null && <p className="mt-2 text-sm text-muted-foreground">{formatMoney.format(status.hourlyAmount)}/ч{total != null && (status.costAmount != null || status.trafficAmount != null) ? ` · всего ${formatMoney.format(total)}` : ""}{status.trafficAmount != null ? ` · из них трафик ${formatMoney.format(status.trafficAmount)}` : ""}</p>}
     {status && <a className="mt-3 inline-block text-sm underline" href={status.dashboard} target="_blank" rel="noreferrer">{status.serverId ? `Аренда #${status.serverId}` : `Кабинет · ${providerName}`}</a>}
   </section>;
@@ -433,17 +451,54 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
 function CompactSlotPanel() { return <SlotPanel compact />; }
 const rentalTab = { id: "gpu-rental", context: { kind: "thread" }, availability: "action" } as const;
 
+function useThreadHeaderStatus(threadIds: readonly string[]) {
+  const { status } = useRentalStatus();
+  const sdk = useSdk();
+  const [commands, setCommands] = useState<Record<string, ReturnType<typeof pendingCommand>>>({});
+  const threadKey = threadIds.join(",");
+  const ready = status?.phase === "ready";
+  useEffect(() => {
+    if (!ready || !threadKey) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const pairs = await Promise.all(threadKey.split(",").map(async threadId => {
+        try {
+          const events = await sdk.threads.events.list({ threadId, order: "desc", limit: "12",
+            types: ["item/started", "item/completed", "turn/completed"], signal: abort.signal });
+          const items = events.filter(row => row.type === "item/started" || row.type === "item/completed" || row.type === "turn/completed");
+          return [threadId, pendingCommand(items)] as const;
+        } catch { return [threadId, null] as const; }
+      }));
+      if (abort.signal.aborted) return;
+      setCommands(Object.fromEntries(pairs));
+      timer = setTimeout(() => void refresh(), 4000);
+    };
+    void refresh();
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [sdk, ready, threadKey]);
+  return { status, commands };
+}
+
 export default definePluginApp(app => {
   app.slots.navPanel({ id: "hour-slot", path: "session", title: "RentGPU Fast", icon: "Timer", component: () => <SlotPanel /> });
   app.experimental_sidebarFooter.register({ kind: "disclosure", id: "gpu-rental", label: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel });
   app.slots.experimental_tab({ ...rentalTab, title: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel, layout: "flush" });
   app.slots.experimental_threadAction({
     id: "gpu-rental", title: "RentGPU Fast", icon: "Timer", group: "teraferma", placement: "header",
-    useData: () => useRentalStatus().status,
-    item: ({ experimental_panel, navigate, data }) => ({
-      label: data?.ready ? "GPU · готова" : data?.phase === "stopping" ? "GPU · остановка" : data?.phase === "off" ? "GPU · выключена" : data?.phase === "benchmark" ? "GPU · замер" : data?.phase === "reconnecting" ? "GPU · соединение" : data ? "GPU · загрузка" : "RentGPU Fast", icon: "Timer", run() {
+    useData: ({ threadIds }) => useThreadHeaderStatus(threadIds),
+    item: ({ thread, experimental_panel, navigate, data }) => {
+      const status = data?.status;
+      const command = status?.phase === "ready" && thread.status === "active" ? data?.commands[thread.id] : null;
+      const now = Date.now();
+      const timedWait = command?.waitUntil != null && command.waitUntil > now;
+      const label = command ? (timedWait ? "Агент · таймер" : "Агент · команда")
+        : status?.phase === "ready" ? liveStage(status).header : status?.phase === "stopping" ? "GPU · остановка" : status?.phase === "off" ? "GPU · выключена" : status?.phase === "benchmark" ? "GPU · замер" : status?.phase === "reconnecting" ? "GPU · соединение" : status ? "GPU · загрузка" : "RentGPU Fast";
+      const detail = command ? (timedWait ? `Ожидание в shell · ещё ${countdown(command.waitUntil!, now)}`
+        : `Команда в работе · ${countdown(now, command.startedAt)}`) : undefined;
+      return { label, detail, icon: "Timer", run() {
         if (!experimental_panel.toggleTab({ tab: rentalTab })) navigate.toPluginPanel("session");
-      },
-    }),
+      } };
+    },
   });
 });

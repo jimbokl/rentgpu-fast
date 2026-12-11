@@ -75,6 +75,20 @@
 .rentgpu-status-dot[data-state="busy"] { background: var(--rental-amber); }
 .rentgpu-status-dot[data-state="ready"] { background: var(--rental-green); }
 
+.rentgpu-activity {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0 0 17px;
+  color: var(--rental-muted);
+  font-size: 12px;
+}
+
+.rentgpu-activity-timer {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .rentgpu-overview {
   margin-top: 17px;
   padding: 9px 12px 13px;

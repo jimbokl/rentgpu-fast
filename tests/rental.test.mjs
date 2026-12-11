@@ -20,7 +20,7 @@ mock.module(new URL("../model-proxy.ts", import.meta.url), {
     listen: async () => {}, close() {}, allow(value) { state.accepting = value; }, setUnavailable() {},
     setGeneration(value) { state.generation = value; }, setInference(value) { state.inference = value; }, inference() { return state.inference; },
     arm() { state.lastActivity ??= Date.now(); }, reset() { state.lastActivity = null; },
-    activity() { return { active: state.active, lastActivity: state.lastActivity }; },
+    activity() { return { active: state.active, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity: state.lastActivity }; },
   }) },
 });
 
