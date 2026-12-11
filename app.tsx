@@ -222,7 +222,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
     <p role="status" className="mt-2 flex items-center gap-2 text-sm"><span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${status?.ready ? "bg-emerald-500" : status?.phase && status.phase !== "off" ? "bg-amber-500" : "bg-muted-foreground"}`} />{headline}</p>
-    {status?.configured && !status.invalidToken && <section aria-label="Баланс аренды" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
+    {status?.configured && !status.invalidToken && <section aria-label="Состояние аренды" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
       <dl>
         <dt className="text-sm text-muted-foreground">Баланс · {providerName}</dt>
         <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceAmount == null ? "—" : formatMoney.format(status.balanceAmount)}</dd>
@@ -236,6 +236,17 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         <dd role="timer" aria-label="Время платной аренды" className="mt-1 font-mono text-3xl tabular-nums">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</dd>
       </dl>}
       <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>
+      {status.download != null && !status.ready && status.phase !== "stopping" && <section className="basis-full border-t border-border pt-3" aria-label="Загрузка весов Qwen4">
+        <div className="mb-1 flex justify-between gap-2 text-sm">
+          <span>Основные веса Qwen4</span><span className="tabular-nums">{Math.floor(status.download * 100)}%</span>
+        </div>
+        <progress className="block h-2 w-full accent-primary" value={status.download} max={1} aria-label="Прогресс загрузки основных весов Qwen4" />
+        <p className="mt-1 text-xs text-muted-foreground">
+          {status.download >= 1 ? "Загрузка завершена. Продолжаем подготовку модели." : status.downloadEtaSeconds != null && status.downloadMbps != null
+            ? `${money.format(status.downloadMbps)} Мбит/с · около ${countdown(status.downloadEtaSeconds * 1000, 0)} до конца загрузки`
+            : "Оцениваем оставшееся время по скорости загрузки…"}
+        </p>
+      </section>}
     </section>}
     {status && <div className="mt-4 flex flex-wrap gap-3 text-sm">
       <label className="min-w-0 flex-1 basis-36">Провайдер аренды
@@ -377,17 +388,6 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
       {engineLabels[status.engine]} · до {tokens.format(options.maxOutput)} токенов в ответе
     </p>}
-    {status?.download != null && !status.ready && status.phase !== "stopping" && <section className="mb-4" aria-label="Загрузка весов Qwen4">
-      <div className="mb-1 flex justify-between gap-2 text-sm">
-        <span>Основные веса Qwen4</span><span className="tabular-nums">{Math.floor(status.download * 100)}%</span>
-      </div>
-      <progress className="block h-2 w-full accent-primary" value={status.download} max={1} aria-label="Прогресс загрузки основных весов Qwen4" />
-      <p className="mt-1 text-xs text-muted-foreground">
-        {status.download >= 1 ? "Загрузка завершена. Продолжаем подготовку модели." : status.downloadEtaSeconds != null && status.downloadMbps != null
-          ? `${money.format(status.downloadMbps)} Мбит/с · около ${countdown(status.downloadEtaSeconds * 1000, 0)} до конца загрузки`
-          : "Оцениваем оставшееся время по скорости загрузки…"}
-      </p>
-    </section>}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>
       <div><dt className="text-muted-foreground">Первый токен на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.ttft_s)} с</dd></div>
