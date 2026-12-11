@@ -23,6 +23,6 @@ nohup bash -c '
     --host 127.0.0.1 --port "$port" --ctx 204800 \
     --model-id qwen4-35b-a3b-abliterated-q3-strata-1m --no-vision --embed-host \
     --drafter dflash2 --drafter-path "$root/draft" --quant kv=seal2,draft=int8 \
-    --prefill-chunk 8192 --kv-disk off --max-queue 8 \
+    --temperature 0 --prefill-chunk 8192 --kv-disk off --max-queue 8 \
     >> "$log" 2>&1 < /dev/null &
 printf '%s\n' "$!" > serve.pid
