@@ -31,10 +31,10 @@ const empty = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputToken
 const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, reliability: 0.99,
   disk: 90, cuda: "12.8", price: 37, disk_rub: 0.5, net_down: 1500, traffic_rub: 0.5 };
 
-async function fixture(t) {
+async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
-    offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [],
+    offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [], vastCatalogError: false,
     gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
     vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0, vastCharges: "pending" };
   t.mock.method(Date, "now", () => state.now);
@@ -83,6 +83,7 @@ async function fixture(t) {
               { type: "bwd", amount: 0.05 }, { type: "bwu", amount: 0.002 }] }] });
         }
         case "/api/v0/bundles/": {
+          if (state.vastCatalogError) return Response.json({}, { status: 503 });
           const query = JSON.parse(init.body);
           assert.equal(query.allocated_storage, 80);
           assert.equal(query.gpu_name.eq, "RTX 4090");
@@ -127,6 +128,7 @@ async function fixture(t) {
         return Response.json({ verified: true, ssh_key_set: true, balance_rub: amount }, { status: state.accountStatus });
       }
       case "/api/offers":
+        if (!apiToken) assert.equal(init?.headers.Authorization, undefined);
         state.catalogGpu.push(url.searchParams.get("gpu"));
         return Response.json({ offers: state.offers });
       case "/api/instances":
@@ -145,7 +147,7 @@ async function fixture(t) {
   });
 
   await plugin({ providers: { register(value) { providers.push(value); } },
-    settings: { define: () => ({ get: async () => ({ apiToken: "tf_live_mock_abcdefghijkl" }), onChange() {}, async experimental_set() {} }) },
+    settings: { define: () => ({ get: async () => (apiToken ? { apiToken } : {}), onChange() {}, async experimental_set() {} }) },
     storage: { kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
     rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register() {} },
     background: { service(_name, handlers) { service = handlers; } }, onDispose(handler) { release = handler; },
@@ -278,6 +280,35 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   await actions.start(null);
   assert.equal(state.startCount, 1);
   assert.equal(memory.get("managed-rental").offerId, updated.offer.id);
+});
+
+test("compares public catalogs in rubles without account calls and keeps a quote if the other catalog fails", async t => {
+  const { actions, memory } = await fixture(t, null);
+  const plan = { workMinutes: 120, setupMinutes: 10, sessionsPerWeek: 5, usdRub: 110 };
+  await actions.set_plan(plan);
+  const comparison = await actions.compare_providers({ dflash: false });
+  const [tera, vast] = comparison.quotes;
+  assert.deepEqual(comparison.plan, plan);
+  assert.equal(comparison.usdRub, 110);
+  assert.equal(comparison.minMbps, 1000);
+  assert.equal(tera.costs.hourlyRub, 47);
+  assert.equal(vast.costs.hourlyRub, 0.45 * plan.usdRub);
+  assert.equal(vast.costs.downloadRub, 30.881001760 * 0.01 * plan.usdRub);
+  assert.ok(Math.abs(vast.costs.sessionRub - (vast.costs.hourlyRub * 130 / 60 + vast.costs.downloadRub)) < 1e-10);
+  assert.ok(Math.abs(vast.costs.monthRub - vast.costs.sessionRub * plan.sessionsPerWeek * 52 / 12) < 1e-10);
+  assert.deepEqual(state.requests, [["GET", "/api/offers"], ["POST", "/api/v0/bundles/"]]);
+
+  const publicQuote = await actions.preflight({ rebuild: true, dflash: false });
+  assert.equal(publicQuote.estimate.session, tera.costs.sessionRub);
+  assert.equal(publicQuote.estimate.coversSession, null);
+  assert.match(publicQuote.problem, /Подключите аккаунт Тераферма/);
+  state.vastCatalogError = true;
+  const partial = await actions.compare_providers({ dflash: false });
+  assert.deepEqual(partial.quotes[0], tera);
+  assert.equal(partial.quotes[1].costs, null);
+  assert.match(partial.quotes[1].problem, /Каталог временно недоступен/);
+  assert.equal(actions.status().phase, "off");
+  assert.equal(memory.has("managed-rental"), false);
 });
 
 test("ranks a two-hour sprint by total cost and uses the same saved plan at launch", async t => {

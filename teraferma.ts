@@ -63,11 +63,12 @@ class TerafermaError extends RentalProviderError {
   }
 }
 
-export function teraferma(token: string, signal: AbortSignal): RentalProvider {
+export function teraferma(token: string | undefined, signal: AbortSignal): RentalProvider {
   async function request(path: string, body?: object): Promise<unknown> {
+    if (!token && !path.startsWith("/offers?")) throw new Error("Добавьте API-токен Терафермы.");
     const response = await fetch(`${api}${path}`, {
       ...(body && { method: "POST", body: JSON.stringify(body) }),
-      headers: { Authorization: `Bearer ${token}`, ...(body && { "Content-Type": "application/json" }) },
+      headers: { ...(token && { Authorization: `Bearer ${token}` }), ...(body && { "Content-Type": "application/json" }) },
       signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]),
       redirect: "error",
     }).catch(() => { throw new Error("Тераферма не ответила. Проверяю состояние аренды."); });

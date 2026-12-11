@@ -20,6 +20,8 @@ cd rentgpu-fast
 
 Use **План спринтов** to set work time, setup time, and sessions per week. The quote ranks offers by GPU and disk for the planned session, including transfer for about 30.88 GB of model weights at every cold start. Enabling DFlash2 adds 0.79 GB of draft weights. The monthly estimate uses 52 weeks per year. Additional downloads may cost extra. The plugin rechecks the catalog and first-hour budget on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
+Before adding account credentials, click **Сравнить провайдеров** to compare Teraferma and Vast.ai offers in rubles. Set your effective exchange rate, including funding fees, in **План спринтов**. The terminal equivalent is `bb plugin rpc call tera-qwen-slot compare_providers --json`.
+
 The Vast.ai public catalog quotes in USD without an API key. The stop button deletes the instance created by RentGPU Fast and its temporary disk. We verified a paid RTX 4090 launch, a streamed response through the BB endpoint with Strata at 200K, and confirmed instance deletion. [GPU acceptance](benchmarks/ACCEPTANCE.md) · [Vast.ai API](https://vast.ai/developers/api)
 
 To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with `uv` installed. For **OpenCode · RentGPU Fast**, run `./install-opencode.sh`. Select the harness from the provider and model picker in a new BB chat. Both harnesses connect to the same loopback endpoint via ACP. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/)

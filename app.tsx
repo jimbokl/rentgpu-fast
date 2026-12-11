@@ -3,11 +3,12 @@ import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { contextWindows, longStrataContext, supportsContext, withContext } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
-import { providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
+import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
 type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
+type Comparison = z.infer<(typeof rpcContract)["compare_providers"]["output"]>;
 type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
@@ -35,6 +36,32 @@ function durationLabel(minutes: number) {
   const hours = Math.floor(minutes / 60);
   const remainder = minutes % 60;
   return hours && remainder ? `${hours} ч ${remainder} мин` : hours ? `${hours} ч` : `${remainder} мин`;
+}
+
+function ProviderComparison({ comparison }: { comparison: Comparison }) {
+  const { gpuModel, minMbps, plan, usdRub, quotes, checkedAt } = comparison;
+  const format = (value: number) => currencyFormats.RUB.format(value);
+  return <section aria-label="Сравнение провайдеров" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
+    <p className="font-medium">{gpuProfiles[gpuModel].label} · от {tokens.format(minMbps)} Мбит/с</p>
+    <table className="mt-2 w-full text-left tabular-nums">
+      <thead><tr className="text-xs text-muted-foreground">
+        <th scope="col" className="py-1 pr-1 font-normal">Провайдер</th>
+        <th scope="col" className="py-1 text-right font-normal">Час</th>
+        <th scope="col" className="py-1 text-right font-normal">Спринт</th>
+        <th scope="col" className="py-1 text-right font-normal">Месяц</th>
+      </tr></thead>
+      <tbody>{quotes.map(({ provider, costs, problem }) => <tr key={provider} className="border-t border-border">
+        <th scope="row" className="py-2 pr-1 font-medium">{providerProfiles[provider].name}</th>
+        {costs ? <>
+          <td className="py-2 pl-1 text-right">{format(costs.hourlyRub)}</td>
+          <td className="py-2 pl-1 text-right font-medium">{format(costs.sessionRub)}<span className="block text-xs font-normal text-muted-foreground">из них {format(costs.downloadRub)} за веса</span></td>
+          <td className="py-2 pl-1 text-right">{format(costs.monthRub)}</td>
+        </> : <td className="py-2 pl-1 text-right text-muted-foreground" colSpan={3}>{problem}</td>}
+      </tr>)}</tbody>
+    </table>
+    <p className="mt-2 text-xs text-muted-foreground">{durationLabel(plan.workMinutes)} работы{plan.setupMinutes > 0 && ` + ${durationLabel(plan.setupMinutes)} подготовки`} · {tokens.format(plan.sessionsPerWeek)} в неделю · курс {money.format(usdRub)} ₽/$ с комиссиями</p>
+    <p className="mt-1 text-xs text-muted-foreground">Диск включён. Спринт и месяц учитывают загрузку весов. Цены на {balanceDate.format(checkedAt)}.</p>
+  </section>;
 }
 
 function RentalReceipt({ receipt, refresh, refreshing }: {
@@ -88,27 +115,32 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [secret, setSecret] = useState("");
   const [engine, setEngine] = useState<"seppia" | "strata">("strata");
   const [preflight, setPreflight] = useState<Preflight | null>(null);
+  const [comparison, setComparison] = useState<Comparison | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "refresh_balance" | "refresh_receipt" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "set_plan" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
   const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
   const plan = draftPlan ?? status?.plan;
+  function clearQuotes() {
+    setPreflight(null);
+    setComparison(null);
+  }
   async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
-      if (draftPlan && (action === "set_plan" || action === "preflight" || action === "start")) {
+      if (draftPlan && (action === "set_plan" || action === "preflight" || action === "compare_providers" || action === "start")) {
         const checked = rentalPlanSchema.safeParse(draftPlan);
         if (!checked.success) {
-          setError("Укажите положительную длительность работы, время подготовки от 0 и число спринтов от 1.");
+          setError("Проверьте время работы и подготовки, число спринтов и курс доллара.");
           return;
         }
-        setPreflight(null);
+        clearQuotes();
         const next = await rpc.call("set_plan", checked.data);
         setStatus(next);
         if (next.message) return;
@@ -116,17 +148,22 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       }
       if (action === "set_plan") return;
       if (action === "preflight") {
-        setPreflight(null);
+        clearQuotes();
         setPreflight(await rpc.call("preflight", { rebuild: true, engine, dflash: draft?.dflash ?? status?.generation.dflash }));
         return;
       }
+      if (action === "compare_providers") {
+        clearQuotes();
+        setComparison(await rpc.call("compare_providers", { dflash: draft?.dflash ?? status?.generation.dflash }));
+        return;
+      }
       if (action === "set_context") {
-        setPreflight(null);
+        clearQuotes();
         if (typeof value === "number") setStatus(await rpc.call("set_context", value));
         return;
       }
       if (action === "set_gpu") {
-        setPreflight(null);
+        clearQuotes();
         const gpu = gpuModelSchema.safeParse(value);
         if (gpu.success) setStatus(await rpc.call("set_gpu", gpu.data));
         return;
@@ -138,7 +175,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         if (provider.success) setStatus(await rpc.call("set_provider", provider.data));
         return;
       }
-      if (action === "start" || action === "configure") setPreflight(null);
+      if (action === "start") clearQuotes();
+      if (action === "configure") setPreflight(null);
       if ((action === "start" || action === "generation") && draft && options) {
         const next = await rpc.call("generation", options);
         setStatus(next);
@@ -162,7 +200,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
   const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
-  const canQuote = canStart || (status?.phase === "off" && status.provider === "vast");
+  const canQuote = status?.phase === "off";
   const contextFits = !status || supportsContext(status.engine ?? engine, status.generation.context);
   const gpuFits = !status || supportsGpu(status.engine ?? engine, status.gpuModel);
   const inference = status?.inference;
@@ -198,7 +236,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </select>
       </label>
       {status.phase === "off" && status.canUseStrata && <label className="min-w-0 flex-1 basis-36">Движок
-        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
+        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); clearQuotes(); }}>
           <option value="strata">Strata · Wide‑64</option>
           <option value="seppia">Seppia · эксперимент</option>
         </select>
@@ -243,10 +281,16 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
               <label key={field}>{label}
                 <input className={control} type="number" min={min} step="1" value={plan[field]} required disabled={Boolean(busy)} onChange={event => {
                   setDraftPlan({ ...plan, [field]: Number(event.target.value) });
-                  setPreflight(null);
+                  clearQuotes();
                 }} />
               </label>
             ))}
+            <label>Курс с комиссиями, ₽/$
+              <input className={control} type="number" min="0.01" step="0.01" value={plan.usdRub === 0 ? "" : plan.usdRub ?? defaultUsdRub} required disabled={Boolean(busy)} onChange={event => {
+                setDraftPlan({ ...plan, usdRub: Number(event.target.value) });
+                clearQuotes();
+              }} />
+            </label>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">План используется при подборе и расчёте цены. Остановка управляется отдельно.</p>
           <div className="mt-3 flex gap-2">
@@ -259,9 +303,11 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     <div className="my-5 flex flex-wrap gap-2">
       <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>
       {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
+      {canQuote && <button className={button} onClick={() => void act("compare_providers")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "compare_providers" ? "Сравниваем цены…" : "Сравнить провайдеров"}</button>}
       <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
       {status?.canStop && status.serverId != null && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
+    {status?.phase === "off" && comparison && <ProviderComparison comparison={comparison} />}
     {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
       {preflight.offer && <>
         {preflight.estimate && <>
@@ -298,7 +344,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           <label>DFlash2
             <select className={control} value={options.dflash ? "on" : "off"} disabled={Boolean(busy)} onChange={event => {
               setDraft({ ...options, dflash: event.target.value === "on" });
-              setPreflight(null);
+              clearQuotes();
             }}>
               <option value="on">Включён</option>
               <option value="off">Выключен</option>
@@ -307,7 +353,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </div>
         <div className="mt-3 flex gap-2">
           <button className={button} disabled={!draft || Boolean(busy)}>Сохранить параметры</button>
-          {draft && <button className={button} type="button" disabled={Boolean(busy)} onClick={() => { setDraft(null); setPreflight(null); }}>Отменить правки</button>}
+          {draft && <button className={button} type="button" disabled={Boolean(busy)} onClick={() => { setDraft(null); clearQuotes(); }}>Отменить правки</button>}
         </div>
       </form>
     </details>}

@@ -19,8 +19,11 @@ export const rentalPlanSchema = z.object({
   workMinutes: z.number().int().positive(),
   setupMinutes: z.number().int().nonnegative(),
   sessionsPerWeek: z.number().int().positive(),
+  usdRub: z.number().positive().optional(),
 });
-export const defaultRentalPlan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
+export type RentalPlan = z.infer<typeof rentalPlanSchema>;
+export const defaultRentalPlan: RentalPlan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
+export const defaultUsdRub = 100;
 
 export type SshEndpoint = { host: string; user: "root"; port: number };
 export type Instance = {
