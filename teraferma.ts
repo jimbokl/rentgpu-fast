@@ -1,7 +1,6 @@
 import { z } from "zod";
+import { RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
 
-export const dashboard = "https://teraferma.io/kabinet/#servers";
-export const tokenSettings = "https://teraferma.io/kabinet/#settings";
 export const gpuModelSchema = z.enum(["rtx-3090", "rtx-4090", "rtx-5090"]);
 export type GpuModel = z.infer<typeof gpuModelSchema>;
 export const defaultGpu: GpuModel = "rtx-4090";
@@ -20,7 +19,7 @@ export const draftBytes = 790_328_424;
 const plannedHours = 4;
 const api = "https://teraferma.io/api";
 
-export const instanceSchema = z.object({
+const instanceSchema = z.object({
   id: z.number().int().positive(),
   status: z.string(),
   gpu: z.string().optional(),
@@ -39,19 +38,24 @@ export const instanceSchema = z.object({
   traffic_rub: z.number().nullish(),
   access: z.object({ ssh: z.object({ host: z.string(), user: z.string(), port: z.coerce.number().int().min(1).max(65535) }).nullish() }).nullish(),
 });
-export type Instance = z.infer<typeof instanceSchema>;
+function normalizeInstance(raw: z.infer<typeof instanceSchema>): Instance {
+  const { price_rub_hour, cost_rub, traffic_rub, access, ...instance } = raw;
+  const ssh = access?.ssh;
+  return {
+    ...instance, hourly: price_rub_hour, cost: cost_rub, traffic: traffic_rub,
+    access: ssh?.host === "teraferma.io" && ssh.user === "root" ? { ssh: { host: ssh.host, user: ssh.user, port: ssh.port } } : null,
+  };
+}
 const offerSchema = z.object({
   id: z.number().int().positive(), gpu: gpuModelSchema, num_gpus: z.literal(1), vram: z.number(),
   verified: z.boolean(), reliability: z.number(), disk: z.number(), cuda: z.coerce.number(),
   price: z.number().positive(), disk_rub: z.number().nonnegative().nullish(), net_down: z.number().nullish(), traffic_rub: z.number().nonnegative().nullish(),
 });
-export class TerafermaError extends Error {
-  readonly status: number;
+class TerafermaError extends RentalProviderError {
   readonly saving: boolean;
 
   constructor(message: string, status: number, saving: boolean) {
-    super(message);
-    this.status = status;
+    super(message, status);
     this.saving = saving;
   }
 
@@ -60,7 +64,7 @@ export class TerafermaError extends Error {
   }
 }
 
-export function teraferma(token: string, signal: AbortSignal) {
+export function teraferma(token: string, signal: AbortSignal): RentalProvider {
   async function request(path: string, body?: object): Promise<unknown> {
     const response = await fetch(`${api}${path}`, {
       ...(body && { method: "POST", body: JSON.stringify(body) }),
@@ -78,10 +82,11 @@ export function teraferma(token: string, signal: AbortSignal) {
   }
   return {
     async account() {
-      return z.object({ verified: z.boolean(), ssh_key_set: z.boolean(), balance_rub: z.number() }).parse(await request("/account"));
+      const { verified, ssh_key_set, balance_rub } = z.object({ verified: z.boolean(), ssh_key_set: z.boolean(), balance_rub: z.number() }).parse(await request("/account"));
+      return { verified, sshKeySet: ssh_key_set, balance: balance_rub };
     },
     async list() {
-      return z.object({ instances: z.array(instanceSchema) }).parse(await request("/instances")).instances;
+      return z.object({ instances: z.array(instanceSchema) }).parse(await request("/instances")).instances.map(normalizeInstance);
     },
     async compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number) {
       const catalog = z.object({ offers: z.array(z.unknown()) }).parse(await request(`/offers?gpu=${gpu}&count=1`));
@@ -94,20 +99,20 @@ export function teraferma(token: string, signal: AbortSignal) {
         const diskRate = extraDisk ? offer.data.disk_rub : 0;
         const trafficRate = offer.data.traffic_rub;
         if (!verified || cuda < 12.8 || vram < profile.vram || offer.data.disk < disk || net_down == null || net_down < minMbps || diskRate == null || trafficRate == null) return [];
-        const diskHourlyRub = extraDisk * diskRate;
-        const hourlyRub = offer.data.price + diskHourlyRub;
-        if (hourlyRub > profile.hourlyCap) return [];
-        return [{ id, reliability, networkMbps: net_down, hourlyRub, diskHourlyRub, trafficRate, downloadRub: trafficRate * downloadGb }];
+        const diskHourly = extraDisk * diskRate;
+        const hourly = offer.data.price + diskHourly;
+        if (hourly > profile.hourlyCap) return [];
+        return [{ id, reliability, networkMbps: net_down, hourly, diskHourly, trafficRate, download: trafficRate * downloadGb }];
       });
-      const expectedCost = (offer: (typeof offers)[number]) => offer.hourlyRub * plannedHours + offer.downloadRub;
-      offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || b.networkMbps - a.networkMbps || a.hourlyRub - b.hourlyRub || b.reliability - a.reliability);
+      const expectedCost = (offer: (typeof offers)[number]) => offer.hourly * plannedHours + offer.download;
+      offers.sort((a, b) => Math.round(expectedCost(a)) - Math.round(expectedCost(b)) || b.networkMbps - a.networkMbps || a.hourly - b.hourly || b.reliability - a.reliability);
       return offers;
     },
     async start(offerId: number, disk = diskGb, restore = true) {
       const payload = await request("/instances", { offer_id: offerId, template, disk, ws_restore: restore });
       return z.object({ id: z.number().int().positive() }).parse(payload).id;
     },
-    async get(id: number) { return instanceSchema.parse(await request(`/instances/${id}`)); },
+    async get(id: number) { return normalizeInstance(instanceSchema.parse(await request(`/instances/${id}`))); },
     async stop(id: number, save: boolean) {
       try {
         z.object({ ok: z.literal(true) }).parse(await request("/instances/stop", { id, save }));

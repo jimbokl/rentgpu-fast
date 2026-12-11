@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -8,10 +9,12 @@ import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { contextWindows, defaultGeneration, generationSchema, supportsContext, withContext, type Generation } from "./generation.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
-import { dashboard, defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, tokenSettings, weightsBytes, TerafermaError, type Instance } from "./teraferma.ts";
+import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
+import { defaultProvider, providerProfiles, providerSchema, RentalProviderError, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
+import { vast } from "./vast.ts";
 
 const run = promisify(execFile);
-const host = "root@teraferma.io";
+const legacyEndpoint = { host: "teraferma.io", user: "root" } as const;
 const key = `${homedir()}/.ssh/teraferma_qwen4_ed25519`;
 const assets = `${homedir()}/.local/share`;
 const piConfig = `${assets}/rentgpu-fast/install-model.py`;
@@ -38,6 +41,7 @@ const balanceInterval = 30_000;
 const meterKey = "rental-meter";
 const optionsKey = "generation-options";
 const gpuModelKey = "gpu-model";
+const providerKey = "rental-provider";
 type Drafting = "dflash2" | "off";
 const inspectSetup = (remoteDir: string, drafting: Drafting) => `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
@@ -52,37 +56,50 @@ const beginSetup = (remoteDir: string, drafting: Drafting) => `cd ${remoteDir}
 nohup bash prepare-cloud.sh ${drafting} >> logs/setup.log 2>&1 </dev/null &
 echo $! > setup.pid`;
 const tokenSchema = z.string().trim().regex(/^tf_live_[A-Za-z0-9_-]{12,160}$/);
+const vastKeySchema = z.string().trim().regex(/^[A-Za-z0-9._~-]{16,256}$/);
 const rentalSchema = z.object({
   id: z.number().int().positive().optional(), requestedAt: z.number(), billingAt: z.number().optional(),
   rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
   idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
   generation: generationSchema.optional(), gpuModel: gpuModelSchema.optional(), stopAttemptedAt: z.number().optional(),
+  provider: providerSchema.optional(), label: z.string().optional(), cancelPending: z.boolean().optional(),
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
 const preflightOptions = rebuildSchema.extend({ dflash: z.boolean().optional() });
 const preflightSchema = z.object({
+  provider: providerSchema,
   offer: z.object({
-    id: z.number(), hourlyRub: z.number(), diskHourlyRub: z.number(), networkMbps: z.number(),
-    trafficRate: z.number(), downloadGb: z.number(), downloadRub: z.number(), firstHourRub: z.number(),
+    id: z.number(), hourly: z.number(), diskHourly: z.number(), networkMbps: z.number(),
+    trafficRate: z.number(), downloadGb: z.number(), download: z.number(), firstHour: z.number(),
+    hourlyRub: z.number().optional(), diskHourlyRub: z.number().optional(), downloadRub: z.number().optional(), firstHourRub: z.number().optional(),
     checkedAt: z.number(),
   }).nullable(),
   problem: z.string().nullable(),
 });
-const metricsSchema = z.object({ decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative(), generated_tokens: z.number().int().nonnegative() });
-const strataMetricsSchema = z.object({ requests: z.array(z.object({
-  decode_ms: z.number().nonnegative(), first_engine_token_s: z.number().nonnegative(), engine_generated: z.number().int().nonnegative(),
-})) });
-const meterSchema = z.object({ id: z.number().int().positive(), inference: inferenceSchema, gpu: gpuSchema.nullable() });
+const engineCounter = z.number().int().nonnegative();
+const metricsSchema = z.object({
+  decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative(), generated_tokens: engineCounter,
+  prefill_s: z.number().nonnegative().optional(), prompt_tokens: engineCounter.optional(), reused_tokens: engineCounter.optional(),
+});
+const strataRequestSchema = z.object({
+  decode_ms: z.number().nonnegative(), first_engine_token_s: z.number().nonnegative(), engine_generated: engineCounter,
+  prompt_ms: z.number().nonnegative().nullish(), prompt_total: engineCounter.nullish(), prompt_read: engineCounter.nullish(),
+  reused: engineCounter.nullish(), finish: z.string().nullish(),
+});
+const strataMetricsSchema = z.object({ requests: z.array(z.unknown()) });
+const meterSchema = z.object({ id: z.number().int().positive(), provider: providerSchema.optional(), inference: inferenceSchema, gpu: gpuSchema.nullable() });
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
+  provider: providerSchema, currency: z.enum(["RUB", "USD"]),
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
   serverId: z.number().nullable(), hourlyRub: z.number().nullable(), costRub: z.number().nullable(), trafficRub: z.number().nullable(),
   balanceRub: z.number().nullable(), balanceCheckedAt: z.number().nullable(), balanceUnavailable: z.boolean(),
+  hourlyAmount: z.number().nullable(), costAmount: z.number().nullable(), trafficAmount: z.number().nullable(), balanceAmount: z.number().nullable(),
   billingAt: z.number().nullable(), billing: z.boolean().nullable(), deadline: z.number().nullable(), idleAt: z.number().nullable(), idleDisabled: z.boolean(),
   message: z.string().nullable(), lastStop: z.enum(["manual", "idle"]).nullable(),
   dashboard: z.string(), tokenSettings: z.string(),
@@ -91,6 +108,8 @@ export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   refresh_balance: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
+  configure_vast: { input: vastKeySchema, output: statusSchema },
+  set_provider: { input: providerSchema, output: statusSchema },
   set_gpu: { input: gpuModelSchema, output: statusSchema },
   set_context: { input: z.literal(contextWindows), output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
@@ -101,12 +120,13 @@ export const rpcContract = defineRpcContract({
   stop: { input: z.null(), output: statusSchema },
 });
 
-function sshArgs(port: number, serverId?: number) {
-  return ["-i", key, "-p", String(port), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", ...(serverId === undefined ? [] : ["-o", `HostKeyAlias=teraferma-qwen-${serverId}`])];
+function sshArgs(port: number, serverId?: number, provider: RentalProviderId = defaultProvider) {
+  return ["-i", key, "-p", String(port), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", ...(serverId === undefined ? [] : ["-o", `HostKeyAlias=${provider}-qwen-${serverId}`])];
 }
-const closeTunnel = (port: number, path = socket) => run("/usr/bin/ssh", [...sshArgs(port), "-S", path, "-O", "exit", host], { timeout: 3500 }).catch(() => undefined);
-const tunnelIsRunning = (port: number, signal: AbortSignal) =>
-  run("/usr/bin/ssh", [...sshArgs(port), "-S", socket, "-O", "check", host], { timeout: 3500, signal }).then(() => true, () => false);
+const sshHost = (endpoint: SshEndpoint) => `${endpoint.user}@${endpoint.host}`;
+const closeTunnel = (endpoint: SshEndpoint, path = socket) => run("/usr/bin/ssh", [...sshArgs(endpoint.port), "-S", path, "-O", "exit", sshHost(endpoint)], { timeout: 3500 }).catch(() => undefined);
+const tunnelIsRunning = (endpoint: SshEndpoint, signal: AbortSignal) =>
+  run("/usr/bin/ssh", [...sshArgs(endpoint.port), "-S", socket, "-O", "check", sshHost(endpoint)], { timeout: 3500, signal }).then(() => true, () => false);
 
 async function ready(context: number, signal: AbortSignal) {
   try {
@@ -119,7 +139,8 @@ async function ready(context: number, signal: AbortSignal) {
 }
 
 const matching = (srv: Instance) => srv.status !== "stopped" && gpuModelSchema.safeParse(srv.gpu).success && srv.gpu_count === 1 && srv.template === template;
-const describe = (error: unknown) => error instanceof Error ? error.message : "Тераферма недоступна.";
+const describe = (error: unknown) => error instanceof Error ? error.message : "Провайдер аренды недоступен.";
+const authError = (error: unknown) => error instanceof RentalProviderError && [401, 403].includes(error.status);
 
 export default async function plugin(bb: BbPluginApi) {
   bb.providers.register({
@@ -184,20 +205,28 @@ export default async function plugin(bb: BbPluginApi) {
       installUrl: "https://github.com/jimbokl/rentgpu-fast#выбор-харнесса",
     },
   });
-  const settings = bb.settings.define({ apiToken: { type: "string", label: "API-токен Терафермы", secret: true } });
-  let token = (await settings.get()).apiToken;
+  const settings = bb.settings.define({
+    apiToken: { type: "string", label: "API-токен Терафермы", secret: true },
+    vastApiKey: { type: "string", label: "API-ключ Vast.ai", secret: true },
+  });
+  let credentials = await settings.get();
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
   let selectedGpu = gpuModelSchema.safeParse(await bb.storage.kv.get(gpuModelKey)).data ?? defaultGpu;
+  let selectedProvider = providerSchema.safeParse(await bb.storage.kv.get(providerKey)).data ?? defaultProvider;
   const canUseStrata = await access(`${engineFiles.strata.local}/profile.json`).then(() => true, () => false);
   const old = z.object({ port: z.number().int().min(1).max(65535), url: z.string() }).safeParse(await bb.storage.kv.get("hour-slot"));
   const oldId = old.success ? /^https:\/\/teraferma\.io\/kabinet\/#server\/(\d{1,12})$/.exec(old.data.url)?.[1] : undefined;
   let legacyId = !managed.success && oldId ? Number(oldId) : null;
+  const providerId = () => rental ? rental.provider ?? defaultProvider : legacyId ? defaultProvider : selectedProvider;
+  const profile = () => providerProfiles[providerId()];
+  const tokenFor = (provider: RentalProviderId) => provider === "vast" ? credentials.vastApiKey : credentials.apiToken;
+  const token = () => tokenFor(providerId());
   const proxy = modelProxy();
   proxy.setGeneration(rental?.generation ?? (rental ? defaultGeneration : generation));
   const savedMeter = meterSchema.safeParse(await bb.storage.kv.get(meterKey)).data;
-  let meter = !rental || savedMeter?.id === rental.id ? savedMeter : undefined;
+  let meter = (savedMeter?.provider ?? defaultProvider) === providerId() && (!rental || savedMeter?.id === rental.id) ? savedMeter : undefined;
   let meterId = meter?.id;
   if (meter) proxy.setInference(meter.inference);
   const abort = new AbortController();
@@ -208,13 +237,13 @@ export default async function plugin(bb: BbPluginApi) {
   let hasBeenReady = false;
   let message: string | null = null;
   let invalidToken = false;
-  let balance: { rub: number; checkedAt: number } | null = null;
+  let balance: { amount: number; checkedAt: number } | null = null;
   let balanceUnavailable = false;
   let lastBalanceAttempt: number | null = null;
   let unchangedBalancePolls = 0;
-  let accountRequest: ReturnType<ReturnType<typeof teraferma>["account"]> | null = null;
+  let accountRequest: ReturnType<RentalProvider["account"]> | null = null;
   let lastStop: "manual" | "idle" | null = null;
-  let tunnelPortNumber: number | null = null;
+  let tunnelEndpoint: SshEndpoint | null = null;
   let healthFailures = 0;
   let connecting: Promise<void> | null = null;
   let setupMessage: string | null = null;
@@ -242,7 +271,7 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.set("managed-rental", value);
     if (!rental && value) unchangedBalancePolls = 0;
     rental = value;
-    proxy.setUnavailable(value?.stopping ? "Тераферма останавливает Qwen4." : value?.verified ? "BB восстанавливает SSH-туннель к Qwen4." : value ? "Qwen4 готовится. Статус запуска виден в панели Терафермы в BB." : "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.");
+    proxy.setUnavailable(value?.stopping || value?.cancelPending ? "Сервер Qwen4 останавливается." : value?.verified ? "BB восстанавливает SSH-туннель к Qwen4." : value ? "Qwen4 готовится. Статус запуска виден в панели RentGPU Fast." : "Qwen4 выключена. Запустите сервер в панели RentGPU Fast.");
   };
   const speak = (text: string) => { void run("/usr/bin/say", [text], { timeout: 12000 }).catch(() => undefined); };
   function updatePower(enabled: boolean) {
@@ -255,20 +284,28 @@ export default async function plugin(bb: BbPluginApi) {
       stayAwake = null;
     }
   }
-  const api = () => {
-    if (!token || invalidToken) throw new Error("Добавьте действующий API-токен Терафермы.");
-    return teraferma(token, abort.signal);
+  const clientFor = (provider: RentalProviderId, value?: string): RentalProvider => {
+    if (provider === "vast") return vast(value, abort.signal, `${key}.pub`);
+    if (!value) throw new Error("Добавьте API-токен Терафермы.");
+    return teraferma(value, abort.signal);
   };
-  function setToken(value: typeof token) {
-    if (token !== value) {
-      token = value;
-      accountRequest = null;
-      balance = null;
-      balanceUnavailable = false;
-      lastBalanceAttempt = null;
-      unchangedBalancePolls = 0;
-    }
+  const api = () => {
+    const value = token();
+    if (!value || invalidToken) throw new Error(`Добавьте действующий API-ключ в настройках ${profile().name}.`);
+    return clientFor(providerId(), value);
+  };
+  function resetBalance() {
+    accountRequest = null;
+    balance = null;
+    balanceUnavailable = false;
+    lastBalanceAttempt = null;
+    unchangedBalancePolls = 0;
     invalidToken = false;
+  }
+  function updateCredentials(value: typeof credentials) {
+    const previous = token();
+    credentials = value;
+    if (token() !== previous) resetBalance();
   }
   function readAccount(isBalancePoll = false) {
     if (accountRequest) return accountRequest;
@@ -276,16 +313,16 @@ export default async function plugin(bb: BbPluginApi) {
     lastBalanceAttempt = Date.now();
     const request = client.account().then(account => {
       if (accountRequest === request) {
-        if (balance?.rub !== account.balance_rub) unchangedBalancePolls = 0;
+        if (balance?.amount !== account.balance) unchangedBalancePolls = 0;
         else if (isBalancePoll) unchangedBalancePolls++;
-        balance = { rub: account.balance_rub, checkedAt: Date.now() };
+        balance = { amount: account.balance, checkedAt: Date.now() };
         balanceUnavailable = false;
       }
       return account;
     }, error => {
       if (accountRequest === request) {
         if (isBalancePoll) unchangedBalancePolls = 0;
-        if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
+        if (authError(error)) invalidToken = true;
         balanceUnavailable = true;
       }
       throw error;
@@ -294,30 +331,31 @@ export default async function plugin(bb: BbPluginApi) {
     return request;
   }
   async function refreshBalance(force = false) {
-    if (!token || invalidToken || abort.signal.aborted) return;
+    if (!token() || invalidToken || abort.signal.aborted) return;
     if (!force && (unchangedBalancePolls >= 2 || (lastBalanceAttempt !== null && Date.now() - lastBalanceAttempt < balanceInterval))) return;
     await readAccount(!force && Boolean(rental || legacyId)).catch(() => undefined);
   }
   function handleError(error: unknown) {
-    if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
+    if (authError(error)) invalidToken = true;
     message = describe(error);
   }
-  const canStop = () => Boolean(rental?.id && !rental.stopping && instance?.status !== "stopped");
+  const canStop = () => Boolean(rental && !rental.cancelPending && !rental.stopping && instance?.status !== "stopped"
+    && (rental.id || rental.provider === "vast"));
   const syncPi = (value: Generation) => run("/usr/bin/python3", [piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput)], { timeout: 5000 });
 
   async function persistMeter(id: number) {
     const inference = proxy.inference();
     if (meter?.id === id && meter.inference === inference && meter.gpu === gpuMetrics) return;
-    const snapshot = { id, inference, gpu: gpuMetrics };
+    const snapshot = { id, provider: providerId(), inference, gpu: gpuMetrics };
     await bb.storage.kv.set(meterKey, snapshot);
     meter = snapshot;
   }
 
-  function sampleGpu(id: number, port: number) {
+  function sampleGpu(id: number, endpoint: SshEndpoint) {
     if (Date.now() - lastGpuAt < 8000) return;
     lastGpuAt = Date.now();
     const command = "nvidia-smi --query-gpu=power.draw,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits -i 0";
-    void run("/usr/bin/ssh", [...sshArgs(port, id), "-S", socket, host, command], { timeout: 3000, signal: abort.signal })
+    void run("/usr/bin/ssh", [...sshArgs(endpoint.port, id, providerId()), "-S", socket, sshHost(endpoint), command], { timeout: 3000, signal: abort.signal })
       .then(({ stdout }) => {
         if (rental?.id === id && !rental.stopping) gpuMetrics = readGpu(stdout, gpuMetrics, Date.now()) ?? gpuMetrics;
       }, () => { /* GPU telemetry is optional. */ });
@@ -326,34 +364,39 @@ export default async function plugin(bb: BbPluginApi) {
     const activity = proxy.activity();
     const billingAt = rental?.billingAt ?? null;
     const displayedInstance = instance ?? previousInstance;
+    const { currency, dashboard, tokenSettings } = profile();
+    const rubles = currency === "RUB";
+    const balanceAmount = invalidToken ? null : balance?.amount ?? null;
     return {
-      configured: Boolean(token), invalidToken, ready: isReady, active: activity.active,
+      configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency,
       engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
-      phase: rental?.stopping ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
+      phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
-      hourlyRub: displayedInstance?.price_rub_hour ?? null, costRub: displayedInstance?.cost_rub ?? null,
-      trafficRub: displayedInstance?.traffic_rub ?? null,
-      balanceRub: invalidToken ? null : balance?.rub ?? null, balanceCheckedAt: invalidToken ? null : balance?.checkedAt ?? null, balanceUnavailable,
+      hourlyRub: rubles ? displayedInstance?.hourly ?? null : null, costRub: rubles ? displayedInstance?.cost ?? null : null,
+      trafficRub: rubles ? displayedInstance?.traffic ?? null : null, balanceRub: rubles ? balanceAmount : null,
+      hourlyAmount: displayedInstance?.hourly ?? null, costAmount: displayedInstance?.cost ?? null,
+      trafficAmount: displayedInstance?.traffic ?? null, balanceAmount,
+      balanceCheckedAt: invalidToken ? null : balance?.checkedAt ?? null, balanceUnavailable,
       billing: instance?.billing ?? null, billingAt, deadline: billingAt === null ? null : billingAt + hour,
       idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
       idleDisabled: rental?.idleDisabled === true,
       message: rental?.failure ?? message ?? setupMessage ?? (instance?.note === "Сервер готов" && !isReady ? null : instance?.note) ?? instance?.stage_note ?? null, lastStop,
-      dashboard: rental?.id ? `https://teraferma.io/kabinet/#server/${rental.id}` : dashboard,
+      dashboard: rubles && rental?.id ? `https://teraferma.io/kabinet/#server/${rental.id}` : dashboard,
       tokenSettings,
     };
   }
   async function stopLocal() {
     connection?.abort();
     await connecting;
-    if (tunnelPortNumber !== null) await closeTunnel(tunnelPortNumber);
-    tunnelPortNumber = null;
+    if (tunnelEndpoint) await closeTunnel(tunnelEndpoint);
+    tunnelEndpoint = null;
     healthFailures = 0;
     isReady = false;
     proxy.allow(false);
   }
-  function connect(port: number, serverId: number, rebuild: boolean, openTunnel: boolean) {
+  function connect(endpoint: SshEndpoint, serverId: number, rebuild: boolean, openTunnel: boolean) {
     if (connecting || Date.now() - lastConnect < 20_000) return;
     lastConnect = Date.now();
     const controller = new AbortController();
@@ -365,11 +408,12 @@ export default async function plugin(bb: BbPluginApi) {
     connection = controller;
     const signal = AbortSignal.any([controller.signal, abort.signal]);
     connecting = (async () => {
-      const args = sshArgs(port, serverId);
+      const args = sshArgs(endpoint.port, serverId, providerId());
+      const host = sshHost(endpoint);
       if (openTunnel) {
-        if (tunnelPortNumber !== null && tunnelPortNumber !== port) await closeTunnel(tunnelPortNumber);
-        await closeTunnel(port);
-        tunnelPortNumber = null;
+        if (tunnelEndpoint) await closeTunnel(tunnelEndpoint);
+        else await closeTunnel(endpoint);
+        tunnelEndpoint = null;
         healthFailures = 0;
       }
       if (signal.aborted) return;
@@ -394,7 +438,7 @@ export default async function plugin(bb: BbPluginApi) {
               else if (stage === "serve-failed") setupFailure = "Движок Qwen завершился с ошибкой. Аренда останавливается.";
               else if (bytes >= weightsBytes) setupMessage = "Основные веса скачаны. Движок завершает подготовку.";
               else if (bytes > 0) setupMessage = `Основные веса: ${gigabytes.format(bytes / 1e9)} из ${gigabytes.format(weightsBytes / 1e9)} ГБ.`;
-              else setupMessage = "Тераферма загружает модель из исходных файлов.";
+              else setupMessage = "Загружаем файлы модели.";
             }
             return;
           }
@@ -404,19 +448,19 @@ export default async function plugin(bb: BbPluginApi) {
         await run("/usr/bin/ssh", [...args, host, `bash ${config.remote}/start-cloud.sh ${launchArgs}${retryStrata ? " retry" : ""}`], { timeout: 16000, signal });
         if (openTunnel) {
           await run("/usr/bin/ssh", [...args, "-M", "-S", socket, "-fNT", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${tunnelPort}:127.0.0.1:8098`, host], { timeout: 15000, signal });
-          tunnelPortNumber = port;
+          tunnelEndpoint = endpoint;
         }
       } catch {
         if (!signal.aborted) message = rental?.verified ? "BB повторит проверку соединения с Qwen4." : "Не удалось запустить Qwen или подключить SSH. BB повторит подключение.";
       }
     })().finally(() => { connecting = null; connection = null; });
   }
-  async function checkConnection(current: Rental, hostId: number, port: number) {
-    if (tunnelPortNumber !== port) {
+  async function checkConnection(current: Rental, hostId: number, endpoint: SshEndpoint) {
+    if (tunnelEndpoint?.port !== endpoint.port || tunnelEndpoint.host !== endpoint.host) {
       if (proxy.activity().active) return;
       isReady = false;
       proxy.allow(false);
-      connect(port, hostId, current.rebuild === true, true);
+      connect(endpoint, hostId, current.rebuild === true, true);
       return;
     }
     if (await ready((current.generation ?? defaultGeneration).context, abort.signal)) {
@@ -429,7 +473,7 @@ export default async function plugin(bb: BbPluginApi) {
         proxy.arm();
       }
       proxy.allow(true);
-      sampleGpu(hostId, port);
+      sampleGpu(hostId, endpoint);
       if (Date.now() - lastMetricsAt >= 8000) {
         lastMetricsAt = Date.now();
         const seppia = current.engine === "seppia";
@@ -441,10 +485,17 @@ export default async function plugin(bb: BbPluginApi) {
               const last = metricsSchema.safeParse(body.last_request);
               if (last.success && last.data.generated_tokens > 0) metrics = last.data;
             } else {
-              const reading = strataMetricsSchema.safeParse(body).data?.requests[0];
+              const latest = strataMetricsSchema.safeParse(body).data?.requests[0];
+              const reading = strataRequestSchema.safeParse(latest).data;
               if (reading && reading.decode_ms > 0 && reading.engine_generated > 0) {
+                const { prompt_total, prompt_read, prompt_ms } = reading;
+                const reused = prompt_total != null && prompt_read != null && prompt_read <= prompt_total
+                  && (reading.reused ?? 0) <= prompt_total && reading.finish !== "cancel"
+                  ? Math.max(prompt_total - prompt_read, reading.reused ?? 0) : undefined;
                 metrics = { decode_tok_s: Math.max(0, reading.engine_generated - 1) * 1000 / reading.decode_ms,
-                  ttft_s: reading.first_engine_token_s, generated_tokens: reading.engine_generated };
+                  ttft_s: reading.first_engine_token_s, generated_tokens: reading.engine_generated,
+                  prefill_s: prompt_ms == null ? undefined : prompt_ms / 1000, prompt_tokens: prompt_total ?? undefined,
+                  reused_tokens: reused };
               }
             }
           }
@@ -459,26 +510,30 @@ export default async function plugin(bb: BbPluginApi) {
     isReady = false;
     proxy.allow(false);
     proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
-    if (!await tunnelIsRunning(port, abort.signal)) {
+    if (!await tunnelIsRunning(endpoint, abort.signal)) {
       if (abort.signal.aborted) return;
-      tunnelPortNumber = null;
+      tunnelEndpoint = null;
       lastConnect = 0;
-      connect(port, hostId, current.rebuild === true, true);
+      connect(endpoint, hostId, current.rebuild === true, true);
       return;
     }
     if (!proxy.activity().active && !abort.signal.aborted) {
-      connect(port, hostId, current.rebuild === true, false);
+      connect(endpoint, hostId, current.rebuild === true, false);
     }
   }
   async function sendStop(current: Rental) {
     if (!current.id || Date.now() - (current.stopAttemptedAt ?? 0) < stopRetryDelay) return;
     await store({ ...current, stopAttemptedAt: Date.now() });
-    await api().stop(current.id, current.verified === true && !current.rebuild);
+    await api().stop(current.id, current.verified === true && !current.rebuild, current.label);
   }
 
   async function requestStop(reason: "manual" | "idle" | "setup" | "network") {
     const current = rental;
-    if (!current?.id || !canStop()) return;
+    if (!current || !canStop()) return;
+    if (!current.id) {
+      if (reason === "manual") await store({ ...current, cancelPending: true });
+      return;
+    }
     const activity = proxy.activity();
     if (reason === "idle" && (current.idleDisabled || activity.active || activity.lastActivity === null || Date.now() - activity.lastActivity < idle)) return;
     const intent = { ...current, stopping: reason === "setup" ? "manual" as const : reason,
@@ -490,7 +545,7 @@ export default async function plugin(bb: BbPluginApi) {
     await sendStop(intent);
   }
   async function reconcile() {
-    if ((!rental && !legacyId) || !token || invalidToken || abort.signal.aborted) return;
+    if ((!rental && !legacyId) || !token() || invalidToken || abort.signal.aborted) return;
     const client = api();
     if (legacyId !== null) {
       const legacy = await client.get(legacyId);
@@ -504,17 +559,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!rental) return;
     if (!rental.id) {
-      const active = (await client.list()).filter(srv => matching(srv) && srv.gpu === (rental?.gpuModel ?? defaultGpu));
+      const active = (await client.list(rental.label)).filter(srv => rental?.provider === "vast" || matching(srv) && srv.gpu === (rental?.gpuModel ?? defaultGpu));
       const requestTime = rental.requestedAt;
-      const found = active.filter(srv => srv.created_at == null || Date.parse(srv.created_at) >= requestTime - 10_000);
-      if (found.length === 1) await store({ ...rental, id: found[0].id });
+      const found = active.filter(srv => rental?.provider === "vast" || srv.created_at == null || Date.parse(srv.created_at) >= requestTime - 10_000);
+      if (found.length === 1) {
+        await store({ ...rental, id: found[0].id, ...(rental.cancelPending && { stopping: "manual" as const }) });
+      }
       else if (active.length === 0 && Date.now() - requestTime > pendingWait) {
         await store(null);
-        message = "Тераферма не создала сервер. Можно повторить запуск.";
+        message = "Провайдер не создал сервер. Можно повторить запуск.";
       }
       return;
     }
-    instance = await client.get(rental.id);
+    instance = await client.get(rental.id, rental.label);
     if (meterId !== rental.id) {
       meterId = rental.id;
       proxy.setInference(emptyInference);
@@ -525,14 +582,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (instance.status === "stopped" && instance.billing !== true) {
       const stopped = instance;
       const retryOffer = rental.stopping === "network" && !rental.retriedNetwork && rental.billingAt === undefined
-        && stopped.cost_rub === 0 && stopped.traffic_rub === 0 ? rental.offerId : undefined;
+        && stopped.cost === 0 && stopped.traffic === 0 ? rental.offerId : undefined;
       const minMbps = rental.minMbps;
       const engine = rental.engine;
       const retryGpu = rental.gpuModel ?? defaultGpu;
       const previousGeneration = rental.generation ?? defaultGeneration;
       previousInstance = stopped;
       lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
-      const networkFailure = `Тераферма подставила машину с каналом ниже ${minMbps} Мбит/с. Сервер остановлен.`;
+      const networkFailure = `Скорость сети оказалась ниже ${minMbps} Мбит/с. Сервер остановлен.`;
       message = rental.stopping === "network" ? networkFailure : rental.failure ?? stopped.error ?? null;
       await store(null);
       updatePower(false);
@@ -570,8 +627,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (!["stopping", "saving", "stopped"].includes(instance.status)) await sendStop(rental);
       return;
     }
-    if (!rental.verified && instance.gpu && instance.gpu !== (rental.gpuModel ?? defaultGpu)) {
-      setupFailure = `Тераферма выдала другую модель GPU вместо ${gpuProfiles[rental.gpuModel ?? defaultGpu].label}. Аренда останавливается.`;
+    if (!rental.verified && ((instance.gpu && instance.gpu !== (rental.gpuModel ?? defaultGpu)) || instance.gpu_count != null && instance.gpu_count !== 1)) {
+      setupFailure = `Параметры выданной GPU отличаются от заказа на одну ${gpuProfiles[rental.gpuModel ?? defaultGpu].label}. Аренда останавливается.`;
       await requestStop("setup");
       return;
     }
@@ -580,6 +637,7 @@ export default async function plugin(bb: BbPluginApi) {
       await requestStop("network");
       return;
     }
+    if (rental.provider === "vast" && instance.error) setupFailure = instance.error;
     if (setupFailure) {
       await requestStop("setup");
       return;
@@ -595,17 +653,17 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (instance.workspace_ready === true && rental.billingAt && !rental.rebuild) proxy.arm();
     const access = instance.access?.ssh;
-    if (access?.host === "teraferma.io" && access.user === "root") {
-      await checkConnection(rental, instance.id, access.port);
+    if (access && (rental.provider !== "vast" || instance.gpu && instance.gpu_count === 1)) {
+      await checkConnection(rental, instance.id, access);
     }
     const started = rental.billingAt;
     if (started && !lateReminder && Date.now() >= started + hour - 300_000 && Date.now() < started + hour) {
       lateReminder = true;
-      speak("Через пять минут пройдёт час аренды Терафермы.");
+      speak("Через пять минут пройдёт час аренды GPU.");
     }
     if (started && !expiryReminder && Date.now() >= started + hour) {
       expiryReminder = true;
-      speak("Прошёл час аренды Терафермы.");
+      speak("Прошёл час аренды GPU.");
     }
     const activity = proxy.activity();
     if (!rental?.idleDisabled && canStop() && !activity.active && activity.lastActivity !== null && Date.now() - activity.lastActivity >= idle && Date.now() - lastAutoStop >= 20_000) {
@@ -618,10 +676,10 @@ export default async function plugin(bb: BbPluginApi) {
     polling = true;
     void exclusive(reconcile).catch(handleError).finally(() => { polling = false; });
   };
-  settings.onChange(value => { setToken(value.apiToken); void refreshBalance(); poll(); });
+  settings.onChange(value => { updateCredentials(value); void refreshBalance(); poll(); });
 
-  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, model: Generation, gpu = selectedGpu, excludedOffer?: number) {
-    if (rental || legacyId) throw new Error("BB уже управляет арендой Терафермы.");
+  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, model: Generation, gpu = selectedGpu, excludedOffer?: number, allowPublicQuote = false) {
+    if (rental || legacyId) throw new Error("BB уже управляет арендой GPU.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
     if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
@@ -630,24 +688,36 @@ export default async function plugin(bb: BbPluginApi) {
     const config = engineFiles[engine];
     try { await Promise.all([access(key), access(piConfig), ...config.files.map(file => access(`${config.local}/${file}`))]); }
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
-    const client = api();
+    const publicQuote = allowPublicQuote && providerId() === "vast" && (!token() || invalidToken);
+    const client = publicQuote ? clientFor("vast") : api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
     const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
-    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(gpu, diskGb, minMbps, downloadGb), readAccount()]);
-    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда поддерживаемой GPU с PyTorch. Проверьте её перед новым запуском.");
-    if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
+    const [existing, catalog, account, sshKeySet] = await Promise.all([
+      publicQuote ? [] : client.list(),
+      client.compatibleOffers(gpu, diskGb, minMbps, downloadGb),
+      publicQuote ? null : readAccount(),
+      publicQuote ? undefined : client.verifySshKey?.(),
+    ]);
+    if (providerId() === "vast" ? existing.length > 0 : existing.some(matching)) throw new Error("В кабинете уже есть аренда RentGPU Fast или совместимой GPU. Проверьте её перед новым запуском.");
+    if (account && (!account.verified || !(sshKeySet ?? account.sshKeySet))) throw new Error(`Проверьте SSH-ключ в настройках ${profile().name}.`);
     const offers = catalog.filter(offer => offer.id !== excludedOffer);
-    if (!offers.length) throw new Error(`Свободной ${hardware.label} от ${minMbps} Мбит/с до ${hardware.hourlyCap} ₽/ч с указанными тарифами сейчас нет.`);
-    const costForFirstHour = (offer: (typeof offers)[number]) => offer.hourlyRub + offer.downloadRub;
-    const affordable = offers.filter(offer => costForFirstHour(offer) <= account.balance_rub);
+    const rubles = profile().currency === "RUB";
+    const rateLimit = rubles ? ` до ${hardware.hourlyCap} ₽/ч` : "";
+    if (!offers.length) throw new Error(`Свободной ${hardware.label} от ${minMbps} Мбит/с${rateLimit} с указанными тарифами сейчас нет.`);
+    const costForFirstHour = (offer: (typeof offers)[number]) => offer.hourly + offer.download;
+    const affordable = offers.filter(offer => account && costForFirstHour(offer) <= account.balance);
     affordable.sort((a, b) => Number(b.networkMbps >= defaultMinMbps) - Number(a.networkMbps >= defaultMinMbps));
     if (options?.preferOffer) affordable.sort((a, b) => Number(b.id === options.preferOffer) - Number(a.id === options.preferOffer));
-    const best = affordable[0] ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
-    const firstHourRub = costForFirstHour(best);
-    const problem = affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${Math.ceil(firstHourRub)} ₽ на балансе.`;
+    const best = (publicQuote ? offers[0] : affordable[0]) ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
+    const firstHour = costForFirstHour(best);
+    const estimate = rubles ? `${Math.ceil(firstHour)} ₽` : `$${(Math.ceil(firstHour * 100) / 100).toFixed(2)}`;
+    const problem = publicQuote ? "Котировка из каталога. Подключите аккаунт Vast.ai перед запуском."
+      : affordable.length ? null : `Для часа аренды и загрузки весов нужно около ${estimate} на балансе.`;
     return { client, engine, minMbps, affordable, preview: {
-      offer: { id: best.id, hourlyRub: best.hourlyRub, diskHourlyRub: best.diskHourlyRub, networkMbps: best.networkMbps,
-        trafficRate: best.trafficRate, downloadGb, downloadRub: best.downloadRub, firstHourRub, checkedAt: Date.now() },
+      provider: providerId(),
+      offer: { id: best.id, hourly: best.hourly, diskHourly: best.diskHourly, networkMbps: best.networkMbps,
+        trafficRate: best.trafficRate, downloadGb, download: best.download, firstHour, checkedAt: Date.now(),
+        ...(rubles && { hourlyRub: best.hourly, diskHourlyRub: best.diskHourly, downloadRub: best.download, firstHourRub: firstHour }) },
       problem,
     } };
   }
@@ -671,27 +741,30 @@ export default async function plugin(bb: BbPluginApi) {
     hasBeenReady = false;
     lastConnect = 0;
     lastAutoStop = 0;
+    const provider = providerId();
     for (const offer of affordable.slice(0, 5)) {
+      const label = `rentgpu-fast-${randomUUID()}`;
       const pending: Rental = {
         requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model, gpuModel: gpu,
+        provider, ...(provider === "vast" && { label }),
         ...(excludedOffer !== undefined && { retriedNetwork: true }),
       };
       await store(pending);
       try {
-        const id = await client.start(offer.id, diskGb, false);
+        const id = await client.start(offer.id, diskGb, false, label);
         await store({ ...pending, id });
         return;
       } catch (error) {
-        if (error instanceof TerafermaError && error.offerUnavailable) {
+        if (error instanceof RentalProviderError && error.offerUnavailable) {
           message = `Машину уже заняли. Пробуем следующее предложение ${gpuProfiles[gpu].label}.`;
           continue;
         }
-        if (error instanceof TerafermaError && error.status < 500 && ![408, 409, 429].includes(error.status)) await store(null);
+        if (error instanceof RentalProviderError && error.status < 500 && ![408, 409, 429].includes(error.status)) await store(null);
         throw error;
       }
     }
     await store(null);
-    throw new Error(`Доступные ${gpuProfiles[gpu].label} уже заняли. Тераферма не создала аренду, можно повторить поиск.`);
+    throw new Error(`Доступные ${gpuProfiles[gpu].label} уже заняли. Можно повторить поиск.`);
   }
   const safely = async (operation: () => Promise<unknown>) => exclusive(async () => {
     try { await operation(); } catch (error) { handleError(error); }
@@ -705,20 +778,41 @@ export default async function plugin(bb: BbPluginApi) {
     proxy.setGeneration(value);
     message = null;
   }
+  async function configure(provider: RentalProviderId, value: string) {
+    if (provider !== providerId()) throw new Error("Сначала выберите провайдера аренды.");
+    const client = clientFor(provider, value);
+    const account = await client.account();
+    if (!account.verified || !(await client.verifySshKey?.() ?? account.sshKeySet)) {
+      throw new Error(`Добавьте открытый SSH-ключ в настройках ${profile().name}.`);
+    }
+    const next = provider === "vast" ? { vastApiKey: value } : { apiToken: value };
+    await settings.experimental_set(next);
+    updateCredentials({ ...credentials, ...next });
+    resetBalance();
+    balance = { amount: account.balance, checkedAt: Date.now() };
+    lastBalanceAttempt = Date.now();
+    message = null;
+    poll();
+  }
   bb.rpc.register(rpcContract, {
     status: readStatus,
     refresh_balance: async () => { await refreshBalance(true); return readStatus(); },
-    configure: value => safely(async () => {
-      const account = await teraferma(value, abort.signal).account();
-      if (!account.verified || !account.ssh_key_set) throw new Error("Подтвердите почту и добавьте SSH-ключ в настройках Терафермы.");
-      await settings.experimental_set({ apiToken: value });
-      setToken(value);
-      balance = { rub: account.balance_rub, checkedAt: Date.now() };
-      balanceUnavailable = false;
-      lastBalanceAttempt = Date.now();
-      unchangedBalancePolls = 0;
+    configure: value => safely(() => configure(defaultProvider, value)),
+    configure_vast: value => safely(() => configure("vast", value)),
+    set_provider: provider => safely(async () => {
+      if (rental || legacyId) throw new Error("Выбрать провайдера можно между арендами.");
+      if (provider === selectedProvider) return;
+      await bb.storage.kv.set(providerKey, provider);
+      selectedProvider = provider;
+      resetBalance();
+      previousInstance = null;
+      meterId = undefined;
+      meter = undefined;
+      gpuMetrics = null;
+      proxy.setInference(emptyInference);
+      lastStop = null;
       message = null;
-      poll();
+      void refreshBalance();
     }),
     set_gpu: gpu => safely(async () => {
       if (rental || legacyId) throw new Error("Выбрать карту можно между арендами.");
@@ -729,15 +823,16 @@ export default async function plugin(bb: BbPluginApi) {
     set_context: context => safely(() => saveGeneration(withContext(generation, context))),
     generation: value => safely(() => saveGeneration(value)),
     preflight: options => exclusive(async () => {
-      try { return (await prepareStart(options, { ...generation, dflash: options?.dflash ?? generation.dflash })).preview; }
+      try { return (await prepareStart(options, { ...generation, dflash: options?.dflash ?? generation.dflash }, selectedGpu, undefined, true)).preview; }
       catch (error) {
-        if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
-        return { offer: null, problem: describe(error) };
+        if (authError(error)) invalidToken = true;
+        return { provider: providerId(), offer: null, problem: describe(error) };
       }
     }),
     start: options => safely(() => start(options)),
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
+      if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");
       if (!supportsContext(engine, generation.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
       const current = await api().get(id);
       const created = Date.parse(current.created_at ?? "");
@@ -765,7 +860,7 @@ export default async function plugin(bb: BbPluginApi) {
     stop: () => safely(() => requestStop("manual")),
   });
   bb.cli.register({
-    name: "tera-qwen-slot", summary: "Управление арендой Qwen в Тераферме",
+    name: "tera-qwen-slot", summary: "Управление арендой GPU для Qwen",
     commands: [{ name: "status", summary: "Статус аренды", usage: "bb tera-qwen-slot status" }],
     async run([action]) {
       return { exitCode: 0, stdout: action === "status" ? JSON.stringify(readStatus()) : "bb tera-qwen-slot status" };
@@ -773,10 +868,10 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.background.service("qwen-session", {
     async start(signal) {
-      if (old.success) await closeTunnel(old.data.port, oldSocket);
+      if (old.success) await closeTunnel({ ...legacyEndpoint, port: old.data.port }, oldSocket);
       await proxy.listen();
       if (rental?.verified) proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
-      else if (rental) proxy.setUnavailable("Qwen4 готовится. Статус запуска виден в панели Терафермы в BB.");
+      else if (rental) proxy.setUnavailable("Qwen4 готовится. Статус запуска виден в панели RentGPU Fast.");
       listening = true;
       void refreshBalance();
       try {

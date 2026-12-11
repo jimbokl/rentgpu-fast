@@ -38,6 +38,6 @@ fi
 bb plugin build "$root"
 bb plugin install --yes "$root"
 python3 "$root/install-model.py"
-printf 'Добавьте открытый SSH-ключ в настройках Терафермы, если его там ещё нет:\n'
+printf 'Добавьте открытый SSH-ключ в аккаунт провайдера аренды, если его там ещё нет:\n'
 cat "$key.pub"
-printf '\nОткройте RentGPU Fast в BB, подключите API-токен и нажмите «Проверить цену».\n'
+printf '\nОткройте RentGPU Fast в BB, выберите провайдера и нажмите «Проверить цену».\n'

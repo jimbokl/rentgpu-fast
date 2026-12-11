@@ -3,6 +3,7 @@ import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { contextWindows, longStrataContext, supportsContext, withContext } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
+import { providerProfiles, providerSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
@@ -10,15 +11,18 @@ type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
 type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
-  starting: "Тераферма подбирает и запускает сервер",
-  restoring: "Тераферма восстанавливает рабочую папку",
+  starting: "Провайдер запускает сервер",
+  restoring: "Рабочая папка восстанавливается",
   loading: "Qwen4 загружает модель",
   ready: "Qwen4 готова. Выберите Pi, Freehand или OpenCode в чате BB.",
   reconnecting: "BB восстанавливает SSH-туннель",
-  stopping: "Тераферма сохраняет папку и останавливает сервер",
+  stopping: "Сохраняем рабочую папку и останавливаем сервер",
 };
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
-const balanceMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
+const currencyFormats = {
+  RUB: new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" }),
+  USD: new Intl.NumberFormat("ru-RU", { style: "currency", currency: "USD" }),
+};
 const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
 const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K", [longStrataContext]: "1M" };
@@ -48,13 +52,13 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "preflight" | "refresh_balance" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "set_provider" | "preflight" | "refresh_balance" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
   const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
-  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel) {
+  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
@@ -64,12 +68,21 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         return;
       }
       if (action === "set_context") {
+        setPreflight(null);
         if (typeof value === "number") setStatus(await rpc.call("set_context", value));
         return;
       }
       if (action === "set_gpu") {
         setPreflight(null);
-        if (typeof value === "string") setStatus(await rpc.call("set_gpu", value));
+        const gpu = gpuModelSchema.safeParse(value);
+        if (gpu.success) setStatus(await rpc.call("set_gpu", gpu.data));
+        return;
+      }
+      if (action === "set_provider") {
+        setPreflight(null);
+        setSecret("");
+        const provider = providerSchema.safeParse(value);
+        if (provider.success) setStatus(await rpc.call("set_provider", provider.data));
         return;
       }
       if (action === "start" || action === "configure") setPreflight(null);
@@ -80,7 +93,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         setDraft(null);
       }
       if (action === "generation") return;
-      const next = action === "configure" ? await rpc.call("configure", secret.trim())
+      const next = action === "configure" ? status?.provider === "vast" ? await rpc.call("configure_vast", secret.trim()) : await rpc.call("configure", secret.trim())
         : action === "refresh_balance" ? await rpc.call("refresh_balance")
         : action === "auto_stop" ? await rpc.call("auto_stop", status?.idleDisabled === true)
         : action === "start" ? await rpc.call("start", { rebuild: true, engine })
@@ -95,20 +108,23 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
   const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
+  const canQuote = canStart || (status?.phase === "off" && status.provider === "vast");
   const contextFits = !status || supportsContext(status.engine ?? engine, status.generation.context);
   const gpuFits = !status || supportsGpu(status.engine ?? engine, status.gpuModel);
   const inference = status?.inference;
   const gpu = status?.gpu;
-  const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
+  const total = status && (status.costAmount ?? 0) + (status.trafficAmount ?? 0);
+  const providerName = status ? providerProfiles[status.provider].name : "RentGPU Fast";
+  const formatMoney = currencyFormats[status?.currency ?? "RUB"];
   const balanceTime = status?.balanceCheckedAt == null ? null : balanceDate.format(status.balanceCheckedAt);
-  const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Тераферма останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
+  const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
   return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
     <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
     <p role="status" className="mt-2 flex items-center gap-2 text-sm"><span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${status?.ready ? "bg-emerald-500" : status?.phase && status.phase !== "off" ? "bg-amber-500" : "bg-muted-foreground"}`} />{headline}</p>
-    {status?.configured && !status.invalidToken && <section aria-label="Баланс Терафермы" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
+    {status?.configured && !status.invalidToken && <section aria-label="Баланс аренды" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
       <dl>
-        <dt className="text-sm text-muted-foreground">Баланс Терафермы</dt>
-        <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceRub == null ? "—" : balanceMoney.format(status.balanceRub)}</dd>
+        <dt className="text-sm text-muted-foreground">Баланс · {providerName}</dt>
+        <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceAmount == null ? "—" : formatMoney.format(status.balanceAmount)}</dd>
         <dd className="mt-1 text-xs text-muted-foreground" aria-live="polite">
           {status.balanceUnavailable ? balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"
             : balanceTime ? `Обновлено ${balanceTime}` : "Проверяем остаток…"}
@@ -117,6 +133,16 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>
     </section>}
     {status && <div className="mt-4 flex flex-wrap gap-3 text-sm">
+      <label className="min-w-0 flex-1 basis-36">Провайдер аренды
+        <select className={control} value={status.provider} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+          const provider = providerSchema.safeParse(event.target.value);
+          if (provider.success && provider.data !== status.provider) void act("set_provider", provider.data);
+        }}>
+          {providerSchema.options.map(provider => <option key={provider} value={provider}>
+            {providerProfiles[provider].name} · {providerProfiles[provider].currency}{provider === "vast" ? " · эксперимент" : ""}
+          </option>)}
+        </select>
+      </label>
       {status.phase === "off" && status.canUseStrata && <label className="min-w-0 flex-1 basis-36">Движок
         <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => { setEngine(event.target.value === "strata" ? "strata" : "seppia"); setPreflight(null); }}>
           <option value="strata">Strata · Wide‑64</option>
@@ -152,22 +178,23 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна 1M выберите Strata. Профиль Seppia поддерживает окна до 200K.</p>}
     <div className="my-5 flex flex-wrap gap-2">
       <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>
-      {canStart && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
+      {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
-      {status?.canStop && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
+      {status?.canStop && status.serverId != null && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
-    {status?.phase === "off" && preflight && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
+    {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
       {preflight.offer && <>
-        <p className="font-medium">Первый час и загрузка весов ≈ {money.format(preflight.offer.firstHourRub)} ₽</p>
-        <p className="mt-1 text-muted-foreground">{money.format(preflight.offer.hourlyRub)} ₽/ч с диском · {money.format(preflight.offer.downloadRub)} ₽ за {money.format(preflight.offer.downloadGb)} ГБ</p>
+        <p className="font-medium">Первый час и загрузка весов ≈ {formatMoney.format(preflight.offer.firstHour)}</p>
+        <p className="mt-1 text-muted-foreground">{formatMoney.format(preflight.offer.hourly)}/ч с диском · {formatMoney.format(preflight.offer.download)} за {money.format(preflight.offer.downloadGb)} ГБ</p>
         <p className="mt-1 text-muted-foreground">{tokens.format(preflight.offer.networkMbps)} Мбит/с · проверено в {new Date(preflight.offer.checkedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</p>
       </>}
       <p className={preflight.offer ? "mt-2" : undefined}>{preflight.problem ?? "На балансе хватает на первый час и загрузку весов."}</p>
     </section>}
     {needsToken && <form className="mb-5 space-y-3" onSubmit={event => { event.preventDefault(); void act("configure"); }}>
-      <p className="text-sm">Создайте токен в <a className="underline" href={status.tokenSettings} target="_blank" rel="noreferrer">настройках Терафермы</a> в разделе «API-токены» и вставьте его сюда один раз.</p>
-      <label className="block text-sm">API-токен Терафермы
-        <input type="password" autoComplete="off" value={secret} onChange={event => setSecret(event.target.value)} placeholder="tf_live_…" className="mt-1 block w-full rounded-md border border-border bg-background px-3 py-2 font-mono" required />
+      <p className="text-sm">Создайте API-ключ в <a className="underline" href={status.tokenSettings} target="_blank" rel="noreferrer">настройках {providerName}</a> и вставьте его сюда один раз.</p>
+      {status.provider === "vast" && <p className="text-sm">Добавьте открытый SSH-ключ из вывода <code>./install.sh</code> в аккаунт Vast.ai.</p>}
+      <label className="block text-sm">API-ключ {providerName}
+        <input type="password" autoComplete="off" value={secret} onChange={event => setSecret(event.target.value)} placeholder={status.provider === "teraferma" ? "tf_live_…" : undefined} className="mt-1 block w-full rounded-md border border-border bg-background px-3 py-2 font-mono" required />
       </label>
       <button className={button} disabled={Boolean(busy) || !secret.trim()}>{busy === "configure" ? "Проверяем токен…" : "Подключить токен"}</button>
     </form>}
@@ -205,6 +232,11 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>
       <div><dt className="text-muted-foreground">Первый токен на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.ttft_s)} с</dd></div>
+      {status.metrics.prefill_s != null && <div><dt className="text-muted-foreground">Префилл на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.prefill_s)} с</dd></div>}
+      {status.metrics.reused_tokens != null && status.metrics.prompt_tokens != null && status.metrics.reused_tokens <= status.metrics.prompt_tokens && <div>
+        <dt className="text-muted-foreground">Токены из KV-кэша</dt>
+        <dd className="font-mono tabular-nums">{tokens.format(status.metrics.reused_tokens)} / {tokens.format(status.metrics.prompt_tokens)}</dd>
+      </div>}
     </dl>}
     {((status?.engine && status.ready) || Boolean(inference?.requests) || gpu) && <section className="mb-4 rounded-md border border-border p-3" aria-label="Счётчик инференса">
       <h2 className="mb-2 text-sm font-medium">Инференс за аренду</h2>
@@ -226,8 +258,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <p className="mt-1 text-sm text-muted-foreground">Время платной аренды</p>
     </div>}
     <p className="text-sm text-muted-foreground">{status?.phase === "stopping" ? status.billing === false ? "Тарификация GPU завершена." : "Проверяем состояние тарификации." : status?.idleDisabled ? "Автоостановка отменена для текущей аренды." : status?.active ? "Модель обрабатывает запрос. Отсчёт простоя приостановлен." : status?.idleAt != null ? `До автоостановки по простою ${countdown(status.idleAt, now)}` : "Автоостановка после 10 минут без запросов."}</p>
-    {status?.hourlyRub != null && <p className="mt-2 text-sm text-muted-foreground">{money.format(status.hourlyRub)} ₽/ч{totalRub != null && (status.costRub != null || status.trafficRub != null) ? ` · всего ${money.format(totalRub)} ₽` : ""}{status.trafficRub != null ? ` · из них трафик ${money.format(status.trafficRub)} ₽` : ""}</p>}
-    {status && <a className="mt-3 inline-block text-sm underline" href={status.dashboard} target="_blank" rel="noreferrer">{status.serverId ? `Аренда #${status.serverId}` : "Кабинет Терафермы"}</a>}
+    {status?.hourlyAmount != null && <p className="mt-2 text-sm text-muted-foreground">{formatMoney.format(status.hourlyAmount)}/ч{total != null && (status.costAmount != null || status.trafficAmount != null) ? ` · всего ${formatMoney.format(total)}` : ""}{status.trafficAmount != null ? ` · из них трафик ${formatMoney.format(status.trafficAmount)}` : ""}</p>}
+    {status && <a className="mt-3 inline-block text-sm underline" href={status.dashboard} target="_blank" rel="noreferrer">{status.serverId ? `Аренда #${status.serverId}` : `Кабинет · ${providerName}`}</a>}
   </section>;
 }
 
@@ -236,13 +268,13 @@ const rentalTab = { id: "gpu-rental", context: { kind: "thread" }, availability:
 
 export default definePluginApp(app => {
   app.slots.navPanel({ id: "hour-slot", path: "session", title: "RentGPU Fast", icon: "Timer", component: () => <SlotPanel /> });
-  app.experimental_sidebarFooter.register({ kind: "disclosure", id: "gpu-rental", label: "Тераферма — управление арендой", icon: "Timer", component: CompactSlotPanel });
-  app.slots.experimental_tab({ ...rentalTab, title: "Тераферма", icon: "Timer", component: CompactSlotPanel, layout: "flush" });
+  app.experimental_sidebarFooter.register({ kind: "disclosure", id: "gpu-rental", label: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel });
+  app.slots.experimental_tab({ ...rentalTab, title: "RentGPU Fast", icon: "Timer", component: CompactSlotPanel, layout: "flush" });
   app.slots.experimental_threadAction({
-    id: "gpu-rental", title: "Тераферма", icon: "Timer", group: "teraferma", placement: "header",
+    id: "gpu-rental", title: "RentGPU Fast", icon: "Timer", group: "teraferma", placement: "header",
     useData: () => useRentalStatus().status,
     item: ({ experimental_panel, navigate, data }) => ({
-      label: data?.ready ? "Тераферма · готова" : data?.phase === "stopping" ? "Тераферма · остановка" : data?.phase === "off" ? "Тераферма · выключена" : data?.phase === "reconnecting" ? "Тераферма · соединение" : data ? "Тераферма · загрузка" : "Тераферма", icon: "Timer", run() {
+      label: data?.ready ? "GPU · готова" : data?.phase === "stopping" ? "GPU · остановка" : data?.phase === "off" ? "GPU · выключена" : data?.phase === "reconnecting" ? "GPU · соединение" : data ? "GPU · загрузка" : "RentGPU Fast", icon: "Timer", run() {
         if (!experimental_panel.toggleTab({ tab: rentalTab })) navigate.toPluginPanel("session");
       },
     }),

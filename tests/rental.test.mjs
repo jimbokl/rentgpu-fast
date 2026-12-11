@@ -9,7 +9,8 @@ execFile[Symbol.for("nodejs.util.promisify.custom")] = async (command, args) => 
   return { stdout: remote.includes("setup.failed") ? state.setupStage : remote.startsWith("nvidia-smi") ? "190, 12345, 24564, 87, 54\n" : "", stderr: "" };
 };
 mock.module("node:child_process", { namedExports: { execFile, spawn: () => ({ on() {}, unref() {}, kill() {} }) } });
-mock.module("node:fs/promises", { namedExports: { access: async () => {} } });
+const sshKey = "ssh-ed25519 AAAARentgpuFastFixture key";
+mock.module("node:fs/promises", { namedExports: { access: async () => {}, readFile: async () => sshKey } });
 mock.module("node:timers/promises", { namedExports: { setTimeout: (_ms, _value, { signal }) => new Promise(resolve => {
   state.wake = resolve;
   signal.addEventListener("abort", resolve, { once: true });
@@ -34,7 +35,8 @@ async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
     offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [],
-    gpuModel: "rtx-4090", offerId: 71, setupStage: "ready" };
+    gpuModel: "rtx-4090", offerId: 71, setupStage: "ready",
+    vastLabel: null, vastLostStart: false, vastRemoved: false, vastForeignLabel: false, vastDeletes: 0 };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
@@ -52,7 +54,53 @@ async function fixture(t) {
     if (url.host === "127.0.0.1:18198") {
       if (url.pathname === "/health") return Response.json({ loaded: true, max_context: state.healthContext, model: "qwen4-35b-a3b-abliterated-q3-strata-1m" });
       assert.equal(url.pathname, "/metrics");
-      return Response.json({ requests: [{ decode_ms: 500, engine_generated: 101, first_engine_token_s: 0.13 }] });
+      return Response.json({ requests: [{ decode_ms: 500, engine_generated: 101, first_engine_token_s: 0.13,
+        prompt_total: 196000, prompt_read: 1000, reused: 100000, prompt_ms: 120, finish: "stop" }] });
+    }
+    if (url.host === "console.vast.ai") {
+      state.requests.push([init?.method ?? "GET", url.pathname]);
+      if (url.pathname !== "/api/v0/bundles/") assert.equal(init?.headers.Authorization, "Bearer vast-mock-key-1234567");
+      const current = { id: 33, label: state.vastForeignLabel ? "different-label" : state.vastLabel,
+        actual_status: "running", gpu_name: "RTX 4090", num_gpus: 1, start_date: state.now / 1000,
+        ssh_host: "ssh5.vast.ai", ssh_port: 33001, inet_down: 1500, dph_total: 0.45 };
+      switch (url.pathname) {
+        case "/api/v0/users/current": return Response.json({ balance: 8.25 });
+        case "/api/v0/ssh/": return Response.json([{ public_key: sshKey }]);
+        case "/api/v0/bundles/": {
+          const query = JSON.parse(init.body);
+          assert.equal(query.allocated_storage, 80);
+          assert.equal(query.gpu_name.eq, "RTX 4090");
+          assert.equal(query.inet_down.gte, 1000);
+          return Response.json({ offers: [{ id: 96, gpu_name: "RTX 4090", num_gpus: 1, gpu_ram: 24564,
+            verification: "verified", rentable: true, rented: false, cpu_arch: "amd64", reliability2: 0.99,
+            disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
+            search: { totalHour: 0.45, diskHour: 0.03 } }] });
+        }
+        case "/api/v1/instances": {
+          const filter = JSON.parse(url.searchParams.get("select_filters") ?? "{}");
+          if (filter.label) assert.equal(filter.label.eq, state.vastLabel);
+          const foreign = { ...current, id: 123, label: "customer-instance" };
+          return Response.json({ success: true, next_token: null, instances: [foreign, ...(state.vastLabel && !state.vastRemoved ? [current] : [])] });
+        }
+        case "/api/v0/asks/96/": {
+          assert.equal(init.method, "PUT");
+          const setup = JSON.parse(init.body);
+          assert.equal(setup.disk, 80);
+          assert.equal(setup.runtype, "ssh_proxy");
+          assert.equal(setup.cancel_unavail, true);
+          assert.match(setup.label, /^rentgpu-fast-/);
+          state.vastLabel = setup.label;
+          if (state.vastLostStart) throw new Error("response lost");
+          return Response.json({ success: true, new_contract: 33 });
+        }
+        case "/api/v0/instances/33/": {
+          if (init.method !== "DELETE") return Response.json({ instances: state.vastRemoved ? null : current });
+          state.vastDeletes++;
+          assert.equal(state.vastForeignLabel, false);
+          return Response.json({ success: true });
+        }
+        default: assert.fail(`Unexpected fake Vast route: ${url.pathname}`);
+      }
     }
     assert.equal(url.origin, "https://teraferma.io");
     state.requests.push([init?.method ?? "GET", url.pathname]);
@@ -81,7 +129,7 @@ async function fixture(t) {
   });
 
   await plugin({ providers: { register(value) { providers.push(value); } },
-    settings: { define: () => ({ get: async () => ({ apiToken: "tf_live_mock_abcdefghijkl" }), onChange() {} }) },
+    settings: { define: () => ({ get: async () => ({ apiToken: "tf_live_mock_abcdefghijkl" }), onChange() {}, async experimental_set() {} }) },
     storage: { kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
     rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register() {} },
     background: { service(_name, handlers) { service = handlers; } }, onDispose(handler) { release = handler; },
@@ -96,6 +144,71 @@ async function fixture(t) {
   return { actions, tick, memory, provider: providers[0], providers };
 }
 
+test("quotes Vast in USD without a key, then runs the managed SSH and confirmed stop lifecycle", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  const selected = await actions.set_provider("vast");
+  assert.equal(selected.currency, "USD");
+  assert.equal(selected.balanceAmount, null);
+  assert.equal(selected.configured, false);
+  assert.equal(memory.get("rental-provider"), "vast");
+  const quote = await actions.preflight(null);
+  assert.equal(quote.provider, "vast");
+  assert.equal(quote.offer.hourly, 0.45);
+  assert.equal(quote.offer.firstHour, 0.45 + 0.01 * quote.offer.downloadGb);
+  assert.equal(quote.offer.hourlyRub, undefined);
+  assert.match(quote.problem, /Подключите аккаунт/);
+  assert.equal(state.vastLabel, null);
+  const configured = await actions.configure_vast("vast-mock-key-1234567");
+  assert.equal(configured.balanceAmount, 8.25);
+  assert.equal(configured.balanceRub, null);
+  await actions.start(null);
+  assert.equal(memory.get("managed-rental").provider, "vast");
+  assert.equal(memory.get("managed-rental").label, state.vastLabel);
+  assert.match((await actions.set_provider("teraferma")).message, /между арендами/);
+  await tick(21000);
+  assert.ok(state.commands.some(command => command.includes("root@ssh5.vast.ai") && command.includes("HostKeyAlias=vast-qwen-33")));
+  await tick();
+  assert.equal(actions.status().phase, "ready");
+  assert.equal(actions.status().hourlyAmount, 0.45);
+  assert.equal(actions.status().metrics.prefill_s, 0.12);
+  assert.equal(actions.status().metrics.prompt_tokens, 196000);
+  assert.equal(actions.status().metrics.reused_tokens, 195000);
+  await actions.stop(null);
+  assert.equal(state.vastDeletes, 1);
+  assert.equal(actions.status().phase, "stopping");
+  await tick();
+  assert.equal(actions.status().phase, "stopping");
+  state.vastRemoved = true;
+  await tick();
+  assert.equal(actions.status().phase, "off");
+  assert.equal(actions.status().lastStop, "manual");
+  const original = await actions.set_provider("teraferma");
+  assert.equal(original.currency, "RUB");
+  assert.equal(original.configured, true);
+  assert.notEqual(original.balanceAmount, 8.25);
+});
+
+test("recovers a lost Vast launch by its exact label and refuses to delete a foreign instance", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  state.vastLostStart = true;
+  await actions.start(null);
+  assert.equal(memory.get("managed-rental").id, undefined);
+  assert.equal(state.vastDeletes, 0);
+  await actions.stop(null);
+  assert.equal(memory.get("managed-rental").cancelPending, true);
+  await tick();
+  assert.equal(memory.get("managed-rental").id, 33);
+  state.vastForeignLabel = true;
+  await tick();
+  assert.equal(state.vastDeletes, 0);
+  assert.match(actions.status().message, /без метки этой аренды/);
+  state.vastForeignLabel = false;
+  await tick();
+  assert.equal(state.vastDeletes, 1);
+});
+
 test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
   const { actions, memory } = await fixture(t);
   state.requests.length = 0;
@@ -103,8 +216,9 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   state.offers.push({ ...offer, id: 72, price: 10, traffic_rub: null }, { ...offer, id: 73, price: 10, disk_rub: null });
   const estimate = await actions.preflight(null);
   const downloadGb = 31.671330184;
-  assert.deepEqual(estimate.offer, { id: 71, hourlyRub: 47, diskHourlyRub: 10, networkMbps: 1500,
-    trafficRate: 0.5, downloadGb, downloadRub: downloadGb * 0.5, firstHourRub: 47 + downloadGb * 0.5, checkedAt: state.now });
+  assert.deepEqual(estimate.offer, { id: 71, hourly: 47, diskHourly: 10, networkMbps: 1500,
+    trafficRate: 0.5, downloadGb, download: downloadGb * 0.5, firstHour: 47 + downloadGb * 0.5, checkedAt: state.now,
+    hourlyRub: 47, diskHourlyRub: 10, downloadRub: downloadGb * 0.5, firstHourRub: 47 + downloadGb * 0.5 });
   assert.match(estimate.problem, /63 ₽/);
   assert.deepEqual(state.requests, [["GET", "/api/instances"], ["GET", "/api/offers"], ["GET", "/api/account"]]);
   assert.equal(state.commands.length, 0);
@@ -113,8 +227,8 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   assert.equal(state.startCount, 0);
   state.offers[0].traffic_rub = 0;
   const updated = await actions.preflight(null);
-  assert.equal(updated.offer.downloadRub, 0);
-  assert.equal(updated.offer.firstHourRub, 47);
+  assert.equal(updated.offer.download, 0);
+  assert.equal(updated.offer.firstHour, 47);
   assert.equal(updated.problem, null);
   state.offers[0].traffic_rub = 0.5;
   assert.match((await actions.start(null)).message, /63 ₽/);
@@ -240,7 +354,7 @@ test("quotes and starts the chosen GPU, then stops a mismatched instance before 
   assert.equal(state.catalogGpu.length, 0);
   const quote = await actions.preflight(null);
   assert.equal(quote.offer.id, 92);
-  assert.equal(quote.offer.hourlyRub, 99);
+  assert.equal(quote.offer.hourly, 99);
   assert.equal(quote.problem, null);
   await actions.start(null);
   assert.equal(state.startCount, 1);
@@ -248,7 +362,7 @@ test("quotes and starts the chosen GPU, then stops a mismatched instance before 
   assert.deepEqual(state.catalogGpu, ["rtx-5090", "rtx-5090"]);
   await tick();
   assert.equal(actions.status().phase, "stopping");
-  assert.match(actions.status().message, /другую модель GPU/);
+  assert.match(actions.status().message, /Параметры выданной GPU отличаются/);
   assert.deepEqual(state.releases, [{ id: 33, save: false }]);
   assert.ok(!state.commands.some(call => call[0] === "/usr/bin/scp"));
 });

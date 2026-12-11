@@ -1,10 +1,10 @@
 # RentGPU Fast
 
-Run Qwen4 35B with a 204,800-token context on a rented RTX 4090, from BB on a Mac. The plugin selects a Teraferma instance, prepares the model, opens a local OpenAI-compatible endpoint over SSH, and stops the rental after ten idle minutes. Chats stay in BB.
+Run Qwen4 35B with a 204,800-token context on a rented RTX 4090, from BB on a Mac. The plugin selects Teraferma or Vast.ai instances, prepares the model, opens a local OpenAI-compatible endpoint over SSH, and stops the rental after ten idle minutes. Chats stay in BB.
 
 ## First run
 
-Install BB with Pi and Node.js with npm. Verify your Teraferma account and add funds.
+Install BB with your chosen harness and Node.js with npm. Verify your rental account and add funds.
 
 ```bash
 git clone https://github.com/jimbokl/rentgpu-fast.git
@@ -12,16 +12,18 @@ cd rentgpu-fast
 ./install.sh
 ```
 
-1. Register the displayed SSH public key in your Teraferma account.
-2. Open **RentGPU Fast** in BB and save your Teraferma API token.
+1. Register the displayed SSH public key in your rental account.
+2. Open **RentGPU Fast** in BB, select **Провайдер аренды**, and save the provider's API key.
 3. Use **Видеокарта** and **Контекстное окно** next to the engine picker. Strata offers RTX 3090, 4090 and 5090. Seppia uses RTX 4090. Both engines offer 32K, 64K, 128K and 200K. Strata also offers an experimental 1M option with KV streaming. In **Настройки модели**, choose the output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
 The estimate includes one hour of GPU and disk plus transfer for about 30.88 GB of model weights. Enabling DFlash2 adds 0.79 GB of draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
+Vast.ai is experimental. Its public catalog quotes in USD without an API key. The stop button deletes the instance created by RentGPU Fast and its temporary disk. The catalog was verified against the live API. Launch and confirmed deletion were tested with API fixtures. [Vast.ai API](https://vast.ai/developers/api)
+
 To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with `uv` installed. For **OpenCode · RentGPU Fast**, run `./install-opencode.sh`. Select the harness from the provider and model picker in a new BB chat. Both harnesses connect to the same loopback endpoint via ACP. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/)
 
-The Teraferma balance appears at the top of the panel and in its chat tab. It refreshes once on plugin startup and about every 30 seconds during a rental, pausing after two consecutive checks with the same balance. A new rental or a manual refresh that finds a change resumes polling. The panel reads the balance when you click **Обновить**, check the price, or after a confirmed stop. It also shows decode speed, time to first token, API-reported input and output tokens, request counts, rental and transfer charges, and GPU power, utilization, temperature and VRAM. GPU energy is estimated over intervals with readings. [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/)
+The rental balance appears at the top of the panel and in its chat tab. It refreshes once on plugin startup and about every 30 seconds during a rental, pausing after two consecutive checks with the same balance. A new rental or a manual refresh that finds a change resumes polling. The panel reads the balance when you click **Обновить**, check the price, or after a confirmed stop. It also shows decode speed, time to first token, API-reported input and output tokens, request counts, provider-reported rental and transfer charges, and GPU power, utilization, temperature and VRAM. GPU energy is estimated over intervals with readings. [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/)
 
 Strata Wide‑64 is the default. Seppia is an experimental choice with a prebuilt CUDA 12.8 runtime, an API readiness check and protection against repeated tool calls. The benchmark measured 342.2 tokens/s across nine short requests and about 592 tokens/s on new code. Quality regressions in working prompts still need investigation before switching the default. [Benchmarks](benchmarks/README.md) · [Release](https://github.com/jimbokl/rentgpu-fast/releases/tag/v0.1.0)
