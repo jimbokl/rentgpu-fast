@@ -1,4 +1,4 @@
-import { createServer, request } from "node:http";
+import { createServer, request, type ClientRequest } from "node:http";
 import { pipeline } from "node:stream";
 import { applyGeneration, defaultGeneration, seppiaDflashProfile, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
@@ -9,6 +9,7 @@ const inferencePath = /^\/(?:v1\/)?(?:chat\/completions|completions|responses|em
 const chatPath = /^\/(?:v1\/)?chat\/completions\/?$/;
 const maxChatBytes = 32 * 1024 * 1024;
 const seppiaPrefix = `/${seppiaDflashProfile}`;
+const transientConnectionErrors = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"]);
 
 export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
   const active = new Set<object>();
@@ -87,31 +88,55 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       finish(true);
       return;
     }
-    const upstream = request({ host: "127.0.0.1", port: upstreamPort, method: incoming.method, path, headers });
-    upstream.on("error", () => {
-      finish(true);
-      if (!outgoing.headersSent) outgoing.writeHead(502);
-      outgoing.end();
-    });
-    upstream.on("response", response => {
-      const status = response.statusCode ?? 502;
-      const success = status >= 200 && status < 300;
-      const reader = inference && success ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
-      if (reader) response.on("data", chunk => reader.write(chunk));
-      outgoing.writeHead(status, response.headers);
-      pipeline(response, outgoing, error => {
-        const result = reader?.finish();
-        finish(Boolean(error) || !success || result?.failed === true, result?.usage);
-      });
-    });
+    let upstream: ClientRequest | undefined;
     outgoing.on("close", () => {
       if (!outgoing.writableFinished) finish(true);
-      upstream.destroy();
+      upstream?.destroy();
     });
-    if (body === undefined) {
-      incoming.on("error", error => upstream.destroy(error));
-      incoming.pipe(upstream);
-    } else upstream.end(body);
+    if (body === undefined) incoming.on("error", error => upstream?.destroy(error));
+
+    function forward(retrying = false) {
+      if (outgoing.destroyed) return;
+      if (!accepting || epoch !== currentEpoch) {
+        finish(true);
+        outgoing.writeHead(503, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error: { message: unavailable } }));
+        return;
+      }
+
+      const attempt = request({
+        host: "127.0.0.1", port: upstreamPort, method: incoming.method, path, headers,
+        ...(retrying && { agent: false }),
+      });
+      upstream = attempt;
+      attempt.once("error", (error: NodeJS.ErrnoException) => {
+        if (outgoing.destroyed) return;
+        if (!retrying && body !== undefined && !outgoing.headersSent && transientConnectionErrors.has(error.code ?? "")) {
+          setTimeout(() => forward(true), 200);
+          return;
+        }
+        finish(true);
+        if (!outgoing.headersSent) {
+          outgoing.writeHead(502, { "Content-Type": "application/json" });
+          outgoing.end(JSON.stringify({ error: { message: "Связь с моделью по SSH прервалась." } }));
+        } else outgoing.end();
+      });
+      attempt.once("response", response => {
+        const status = response.statusCode ?? 502;
+        const success = status >= 200 && status < 300;
+        const reader = inference && success ? usageReader(response.headers["content-type"]?.startsWith("text/event-stream") === true) : null;
+        if (reader) response.on("data", chunk => reader.write(chunk));
+        outgoing.writeHead(status, response.headers);
+        pipeline(response, outgoing, error => {
+          const result = reader?.finish();
+          finish(Boolean(error) || !success || result?.failed === true, result?.usage);
+        });
+      });
+      if (body === undefined) incoming.pipe(attempt);
+      else attempt.end(body);
+    }
+
+    forward();
   });
   return {
     async listen() {

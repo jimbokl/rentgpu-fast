@@ -50,6 +50,36 @@ test("applies the selected limits, relays SSE and counts each request once", asy
   assert.equal(proxy.inference().requests, 0);
 });
 
+test("retries one reset before response headers without duplicating Pi usage", async t => {
+  const bodies = [];
+  const upstream = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    bodies.push(text);
+    if (bodies.length === 1) {
+      req.socket.destroy();
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ usage: { prompt_tokens: 7, completion_tokens: 3 } }));
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const port = await proxy.listen();
+  proxy.allow(true, "seppia-dflash2");
+  const response = await fetch(`http://127.0.0.1:${port}/seppia-dflash2/v1/chat/completions`, {
+    method: "POST", body: JSON.stringify({ messages: [] }),
+  });
+  assert.equal(response.status, 200);
+  await response.json();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(proxy.inference().requests, 1);
+  assert.equal(proxy.inference().failed, 0);
+  assert.equal(proxy.inference().outputTokens, 3);
+});
+
 test("routes the dedicated Pi endpoint only while the matching profile is ready", async t => {
   const received = [];
   const upstream = createServer((req, res) => {

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { contextWindows, engineLabels, engineSchema, longStrataContext, profileGeneration, seppiaDflashProfile, supportsContext, withContext, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import type { rpcContract } from "./server";
+import "./panel.css";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
 type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
@@ -14,8 +15,8 @@ const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
   starting: "Провайдер запускает сервер",
   restoring: "Рабочая папка восстанавливается",
-  loading: "Qwen4 загружает модель",
-  ready: "Qwen4 готова. Выберите Pi, Freehand или OpenCode в чате BB.",
+  loading: "Загрузка модели",
+  ready: "Модель готова",
   reconnecting: "BB восстанавливает SSH-туннель",
   benchmark: "Аренда для сравнительного замера",
   stopping: "Сохраняем рабочую папку и останавливаем сервер",
@@ -205,8 +206,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       setError(cause instanceof Error ? cause.message : "BB не подтвердил операцию.");
     } finally { setBusy(null); }
   }
-  const button = "rounded-md border border-border px-3 py-2 text-sm disabled:opacity-50";
-  const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
+  const button = "rentgpu-button";
+  const control = "rentgpu-input";
   const needsToken = status && (!status.configured || status.invalidToken);
   const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
   const canQuote = status?.phase === "off";
@@ -219,58 +220,66 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const formatMoney = currencyFormats[status?.currency ?? "RUB"];
   const balanceTime = status?.balanceCheckedAt == null ? null : balanceDate.format(status.balanceCheckedAt);
   const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : status ? descriptions[status.phase] : "Проверяем аренду";
-  return <section className={`mx-auto w-full max-w-xl text-foreground ${compact ? "p-3" : "p-6"}`}>
-    <h1 className={compact ? "text-base font-semibold" : "text-xl font-semibold"}>RentGPU Fast</h1>
-    <p role="status" className="mt-2 flex items-center gap-2 text-sm"><span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${status?.ready ? "bg-emerald-500" : status?.phase && status.phase !== "off" ? "bg-amber-500" : "bg-muted-foreground"}`} />{headline}</p>
-    {status?.configured && !status.invalidToken && <section aria-label="Состояние аренды" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
-      <dl>
-        <dt className="text-sm text-muted-foreground">Баланс · {providerName}</dt>
-        <dd className="mt-1 text-3xl font-semibold tabular-nums">{status.balanceAmount == null ? "—" : formatMoney.format(status.balanceAmount)}</dd>
-        <dd className="mt-1 text-xs text-muted-foreground" aria-live="polite">
-          {status.balanceUnavailable ? balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"
-            : balanceTime ? `Обновлено ${balanceTime}` : "Проверяем остаток…"}
-        </dd>
-      </dl>
-      {status.deadline != null && <dl className="min-w-24">
-        <dt className="text-sm text-muted-foreground">Время аренды</dt>
-        <dd role="timer" aria-label="Время платной аренды" className="mt-1 font-mono text-3xl tabular-nums">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</dd>
-      </dl>}
-      <button type="button" className={button} aria-label="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>{busy === "refresh_balance" ? "Обновляем…" : "Обновить"}</button>
-      {status.download != null && !status.ready && status.phase !== "stopping" && <section className="basis-full border-t border-border pt-3" aria-label="Загрузка весов Qwen4">
-        <div className="mb-1 flex justify-between gap-2 text-sm">
-          <span>Основные веса Qwen4</span><span className="tabular-nums">{Math.floor(status.download * 100)}%</span>
+  return <section className={`rentgpu-panel${compact ? " rentgpu-panel--compact" : ""}`}>
+    <header className="rentgpu-heading">
+      <h1>RentGPU Fast</h1>
+      <p role="status" className="rentgpu-status"><span aria-hidden="true" className="rentgpu-status-dot" data-state={status?.ready ? "ready" : status?.phase && status.phase !== "off" ? "busy" : "off"} />{headline}</p>
+    </header>
+    {status?.configured && !status.invalidToken && <section aria-label="Состояние аренды" className="rentgpu-overview">
+      <div className="rentgpu-overview-tools">
+        <button type="button" className="rentgpu-refresh" aria-label="Обновить баланс" title="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>
+          <Icon name="RefreshCw" aria-hidden="true" className={busy === "refresh_balance" ? "rentgpu-refreshing" : undefined} />
+        </button>
+      </div>
+      <dl className="rentgpu-overview-values" data-timed={status.deadline != null}>
+        <div>
+          <dt>Баланс</dt>
+          <dd aria-label={`Баланс · ${providerName}`} title={balanceTime ? `Обновлено ${balanceTime}` : undefined}>{status.balanceAmount == null ? "—" : formatMoney.format(status.balanceAmount)}</dd>
         </div>
-        <progress className="block h-2 w-full accent-primary" value={status.download} max={1} aria-label="Прогресс загрузки основных весов Qwen4" />
-        <p className="mt-1 text-xs text-muted-foreground">
-          {status.download >= 1 ? "Загрузка завершена. Продолжаем подготовку модели." : status.downloadEtaSeconds != null && status.downloadMbps != null
+        {status.deadline != null && <div>
+          <dt>Время аренды</dt>
+          <dd role="timer" aria-label="Время платной аренды">{status.billingAt == null ? "0:00" : countdown(now, status.billingAt)}</dd>
+        </div>}
+      </dl>
+      {status.balanceUnavailable && <p className="rentgpu-overview-note" role="status">
+        {balanceTime ? `Не удалось обновить · данные на ${balanceTime}` : "Баланс временно недоступен"}
+      </p>}
+      {status.download != null && !status.ready && status.phase !== "stopping" && <section className="rentgpu-download" aria-label="Загрузка весов Qwen4">
+        <div className="rentgpu-download-label">
+          <span>Загрузка весов</span><strong>{Math.floor(status.download * 100)}%</strong>
+        </div>
+        <progress value={status.download} max={1} aria-label="Прогресс загрузки основных весов Qwen4" />
+        <p>
+          {status.download >= 1 ? "Веса скачаны. Подготовка модели…" : status.downloadEtaSeconds != null && status.downloadMbps != null
             ? `${money.format(status.downloadMbps)} Мбит/с · около ${countdown(status.downloadEtaSeconds * 1000, 0)} до конца загрузки`
             : "Оцениваем оставшееся время по скорости загрузки…"}
         </p>
       </section>}
     </section>}
-    {status && <div className="mt-4 flex flex-wrap gap-3 text-sm">
-      <label className="min-w-0 flex-1 basis-36">Провайдер аренды
-        <select className={control} value={status.provider} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+    {status && <div className="rentgpu-fields">
+      <label className="rentgpu-field">Провайдер
+        <span className="rentgpu-select"><select className={control} value={status.provider} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
           const provider = providerSchema.safeParse(event.target.value);
           if (provider.success && provider.data !== status.provider) void act("set_provider", provider.data);
         }}>
           {providerSchema.options.map(provider => <option key={provider} value={provider}>
-            {providerProfiles[provider].name} · {providerProfiles[provider].currency}{provider === "vast" ? " · эксперимент" : ""}
+            {providerProfiles[provider].name}
           </option>)}
-        </select>
+        </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
-      {status.phase === "off" && <label className="min-w-0 flex-1 basis-36">Профиль запуска
-        <select className={control} value={engine} disabled={Boolean(busy)} onChange={event => {
+      <label className="rentgpu-field">Профиль
+        <span className="rentgpu-select"><select className={control} value={engine} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
           const selected = engineSchema.safeParse(event.target.value);
           if (selected.success) void act("set_engine", selected.data);
         }}>
           {engineSchema.options.map(profile => <option key={profile} value={profile} disabled={profile === "strata" && !status.canUseStrata}>
             {engineLabels[profile]}
           </option>)}
-        </select>
-      </label>}
-      <label className="min-w-0 flex-1 basis-36">Видеокарта
-        <select className={control} value={status.gpuModel} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+        </select><Icon name="ChevronDown" aria-hidden="true" /></span>
+      </label>
+      {status.phase === "off" && <div className="rentgpu-hardware">
+      <label className="rentgpu-field">Видеокарта
+        <span className="rentgpu-select"><select className={control} value={status.gpuModel} disabled={Boolean(busy)} onChange={event => {
           const gpu = gpuModelSchema.safeParse(event.target.value);
           if (gpu.success && gpu.data !== status.gpuModel) void act("set_gpu", gpu.data);
         }}>
@@ -279,10 +288,10 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
               {gpuProfiles[gpu].label} · {gpuProfiles[gpu].vram} ГБ
             </option>
           ))}
-        </select>
+        </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
-      <label className="min-w-0 flex-1 basis-36">Контекстное окно
-        <select className={control} value={status.generation.context} disabled={status.phase !== "off" || fixedProfile || Boolean(busy)} onChange={event => {
+      <label className="rentgpu-field">Контекстное окно
+        <span className="rentgpu-select"><select className={control} value={status.generation.context} disabled={fixedProfile || Boolean(busy)} onChange={event => {
           const context = contextWindows.find(limit => String(limit) === event.target.value);
           if (context !== undefined && context !== status.generation.context) void act("set_context", context);
         }}>
@@ -291,8 +300,9 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
               {contextLabels[limit]} · {tokens.format(limit)} токенов
             </option>
           ))}
-        </select>
+        </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
+      </div>}
     </div>}
     {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
     {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна 1M выберите Strata. Профиль Seppia поддерживает окна до 200K.</p>}
@@ -328,12 +338,12 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </form>
       </details>
     )}
-    <div className="my-5 flex flex-wrap gap-2">
-      <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>
+    <div className="rentgpu-actions">
+      {status?.phase === "off" && <button className={`${button} rentgpu-button--primary rentgpu-button--full`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>}
       {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       {canQuote && <button className={button} onClick={() => void act("compare_providers")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "compare_providers" ? "Сравниваем цены…" : "Сравнить провайдеров"}</button>}
-      <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
-      {status?.canStop && status.serverId != null && status.phase !== "benchmark" && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
+      {status && status.phase !== "off" && <button className={`${button} rentgpu-button--full`} onClick={() => void act("stop")} disabled={!status.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>}
+      {status?.canStop && status.serverId != null && status.phase !== "benchmark" && <button className="rentgpu-text-button" onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
     {status?.phase === "off" && comparison && <ProviderComparison comparison={comparison} />}
     {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
@@ -386,7 +396,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </form>
     </details>}
     {status?.engine && options && <p className="mb-3 text-sm text-muted-foreground">
-      {engineLabels[status.engine]} · до {tokens.format(options.maxOutput)} токенов в ответе
+      {gpuProfiles[status.gpuModel].label} · {tokens.format(options.context)} токенов контекста · до {tokens.format(options.maxOutput)} в ответе
     </p>}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>
