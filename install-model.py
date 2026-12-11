@@ -16,7 +16,7 @@ def write_config(path, value):
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800))
+parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800, 1048576))
 parser.add_argument("--max-tokens", type=int)
 args = parser.parse_args()
 if (args.context is None) != (args.max_tokens is None):
@@ -71,3 +71,28 @@ if args.context is not None or not freehand_path.exists():
         freehand.update(desired)
         freehand.setdefault("unbounded_connection_retries", False)
         write_config(freehand_path, freehand)
+
+opencode_path = freehand_path.parent.parent.parent / "opencode" / "config" / "opencode.json"
+if args.context is not None or not opencode_path.exists():
+    opencode = {
+        "autoupdate": False,
+        "enabled_providers": ["rentgpu"],
+        "model": f"rentgpu/{model_id}",
+        "small_model": f"rentgpu/{model_id}",
+        "provider": {
+            "rentgpu": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "RentGPU Fast",
+                "options": {"baseURL": "http://127.0.0.1:18098/v1", "apiKey": "local"},
+                "models": {
+                    model_id: {
+                        "name": "Qwen4 35B · RentGPU Fast",
+                        "tool_call": True,
+                        "limit": {"context": args.context or 204800, "output": args.max_tokens or 8192},
+                    },
+                },
+            },
+        },
+    }
+    if not opencode_path.exists() or json.loads(opencode_path.read_text()) != opencode:
+        write_config(opencode_path, opencode)

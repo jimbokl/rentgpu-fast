@@ -1,5 +1,8 @@
 import { bridgeRequestEnvelopeSchema, experimental_defineProviderBridge, modelListParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { experimental_acpProviderBridge as acp } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { z } from "zod";
+
+const launchOptions = z.object({ acpLaunchSpec: z.object({ command: z.string() }) });
 
 export const experimental_providerBridge = experimental_defineProviderBridge({
   ...acp,
@@ -7,12 +10,19 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     let input: unknown;
     try { input = JSON.parse(line); } catch { return acp.handleLine(line); }
     const request = bridgeRequestEnvelopeSchema.safeParse(input);
-    if (!request.success || request.data.method !== "model/list" || !modelListParamsSchema.safeParse(request.data.params).success) {
+    if (!request.success || request.data.method !== "model/list") {
       return acp.handleLine(line);
     }
+    const params = modelListParamsSchema.safeParse(request.data.params);
+    if (!params.success) {
+      return acp.handleLine(line);
+    }
+    const command = launchOptions.safeParse(params.data.providerOptions).data?.acpLaunchSpec.command;
+    const name = params.data.providerId === "rentgpu-opencode" || command?.endsWith("/opencode") ? "OpenCode"
+      : params.data.providerId === "rentgpu-freehand" || command?.endsWith("/freehand") ? "Freehand" : null;
     const model = {
-      // Freehand fixes the model at process launch. This ACP id skips session/set_model.
-      id: "acp-default", model: "acp-default", displayName: "Qwen4 35B · Freehand",
+      // The dedicated agent config already selects Qwen4.
+      id: "acp-default", model: "acp-default", displayName: name ? `Qwen4 35B · ${name}` : "Qwen4 35B",
       description: "Модель текущей аренды", reasoningDiscovery: "known", supportedReasoningEfforts: [],
       defaultReasoningEffort: "none", isDefault: true,
     };

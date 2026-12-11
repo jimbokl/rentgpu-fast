@@ -33,15 +33,16 @@ const offer = { id: 71, gpu: "rtx-4090", num_gpus: 1, vram: 24, verified: true, 
 async function fixture(t) {
   state = { now: Date.now(), commands: [], active: 0, lastActivity: null, accepting: false, healthContext: 204800, inference: empty,
     providerStatus: "running", providerBilling: true, releases: [], startCount: 0, created: false, rejectStop: false,
-    offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], setupStage: "ready" };
+    offers: [{ ...offer }], balance: 100, accountStatus: 200, balanceGate: null, requests: [], catalogGpu: [],
+    gpuModel: "rtx-4090", offerId: 71, setupStage: "ready" };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
   let release;
   let service;
   let actions;
-  let provider;
+  const providers = [];
   const instance = () => ({ id: 33, status: state.providerStatus, billing: state.providerBilling,
-    gpu: "rtx-4090", gpu_count: 1, template: "pytorch", workspace_ready: true,
+    gpu: state.gpuModel, gpu_count: 1, template: "pytorch", workspace_ready: true,
     specs: { net_down_mbps: 1470 }, access: { ssh: { host: "teraferma.io", user: "root", port: 2222 } },
     cost_rub: 5, traffic_rub: 2,
   });
@@ -61,10 +62,12 @@ async function fixture(t) {
         await state.balanceGate;
         return Response.json({ verified: true, ssh_key_set: true, balance_rub: amount }, { status: state.accountStatus });
       }
-      case "/api/offers": return Response.json({ offers: state.offers });
+      case "/api/offers":
+        state.catalogGpu.push(url.searchParams.get("gpu"));
+        return Response.json({ offers: state.offers });
       case "/api/instances":
         if (init?.method !== "POST") return Response.json({ instances: state.created ? [instance()] : [] });
-        assert.deepEqual(JSON.parse(init.body), { offer_id: 71, template: "pytorch", disk: 80, ws_restore: false });
+        assert.deepEqual(JSON.parse(init.body), { offer_id: state.offerId, template: "pytorch", disk: 80, ws_restore: false });
         state.startCount++;
         state.created = true;
         return Response.json({ id: 33 });
@@ -77,7 +80,7 @@ async function fixture(t) {
     }
   });
 
-  await plugin({ providers: { register(value) { provider = value; } },
+  await plugin({ providers: { register(value) { providers.push(value); } },
     settings: { define: () => ({ get: async () => ({ apiToken: "tf_live_mock_abcdefghijkl" }), onChange() {} }) },
     storage: { kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
     rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register() {} },
@@ -90,7 +93,7 @@ async function fixture(t) {
   const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
   await flush();
   const tick = async (ms = 3500) => { state.now += ms; state.wake(); await flush(); };
-  return { actions, tick, memory, provider };
+  return { actions, tick, memory, provider: providers[0], providers };
 }
 
 test("quotes disk and transfer without renting, then checks live prices and balance again on start", async t => {
@@ -203,10 +206,58 @@ test("saves the next context independently and adjusts an output limit that no l
   assert.equal(state.startCount, 0);
 });
 
+test("launches the 1M context on Strata and blocks an incompatible engine before provider calls", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  const long = { ...options, context: 1048576 };
+  await actions.generation(options);
+  assert.deepEqual((await actions.set_context(long.context)).generation, long);
+  const seppia = { rebuild: true, engine: "seppia" };
+  const requestCount = state.requests.length;
+  assert.match((await actions.preflight(seppia)).problem, /1M выберите Strata/);
+  assert.match((await actions.start(seppia)).message, /1M выберите Strata/);
+  assert.match((await actions.attach({ id: 33, minMbps: 1000, engine: "seppia" })).message, /1M выберите Strata/);
+  assert.equal(state.requests.length, requestCount);
+  assert.equal(state.startCount, 0);
+  await actions.start(null);
+  await tick();
+  assert.deepEqual(memory.get("managed-rental").generation, long);
+  assert.ok(state.commands.some(call => call.at(-1) === "bash /workspace/qwen4-strata/start-cloud.sh 1048576 off"));
+  state.healthContext = long.context;
+  await tick();
+  assert.equal(actions.status().phase, "ready");
+});
+
+test("quotes and starts the chosen GPU, then stops a mismatched instance before setup", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  assert.equal(actions.status().gpuModel, "rtx-4090");
+  state.balance = 200;
+  state.offerId = 92;
+  const requested = { ...offer, id: 92, gpu: "rtx-5090", vram: 32, price: 89 };
+  state.offers = [offer, requested, { ...requested, id: 91, price: 30, vram: 24 }];
+  assert.equal((await actions.set_gpu("rtx-5090")).gpuModel, "rtx-5090");
+  assert.equal(memory.get("gpu-model"), "rtx-5090");
+  assert.match((await actions.preflight({ rebuild: true, engine: "seppia" })).problem, /RTX 4090/);
+  assert.equal(state.catalogGpu.length, 0);
+  const quote = await actions.preflight(null);
+  assert.equal(quote.offer.id, 92);
+  assert.equal(quote.offer.hourlyRub, 99);
+  assert.equal(quote.problem, null);
+  await actions.start(null);
+  assert.equal(state.startCount, 1);
+  assert.equal(memory.get("managed-rental").gpuModel, "rtx-5090");
+  assert.deepEqual(state.catalogGpu, ["rtx-5090", "rtx-5090"]);
+  await tick();
+  assert.equal(actions.status().phase, "stopping");
+  assert.match(actions.status().message, /другую модель GPU/);
+  assert.deepEqual(state.releases, [{ id: 33, save: false }]);
+  assert.ok(!state.commands.some(call => call[0] === "/usr/bin/scp"));
+});
+
 test("uses the selected window to launch and verify the engine, retries an unconfirmed stop", async t => {
-  const { actions, tick, memory, provider } = await fixture(t);
+  const { actions, tick, memory, provider, providers } = await fixture(t);
   assert.equal(provider.id, "rentgpu-freehand");
   assert.equal(provider.icon, "./icons/freehand.svg");
+  assert.ok(providers.some(value => value.id === "rentgpu-opencode" && value.experimental_bridgeOptions.acpLaunchSpec.args.includes("acp")));
   assert.ok(provider.experimental_bridgeOptions.acpLaunchSpec.args.includes("http://127.0.0.1:18098/v1"));
   await actions.generation({ ...options, context: 204800 });
   assert.deepEqual((await actions.set_context(context)).generation, options);

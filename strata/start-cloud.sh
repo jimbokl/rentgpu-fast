@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 context=${1:-204800}
 drafting=${2:-dflash2}
 retry=${3:-}
-case "$context" in 32768|65536|131072|204800) ;; *) exit 2 ;; esac
+case "$context" in 32768|65536|131072|204800|1048576) ;; *) exit 2 ;; esac
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 case "$retry" in ""|retry) ;; *) exit 2 ;; esac
 mkdir -p logs state cache/wide64-200k-spill
@@ -40,6 +40,8 @@ import sys
 profile = json.loads(Path("profile.json").read_text())
 args = profile["args"]
 args[args.index("--max-context") + 1] = sys.argv[1]
+if sys.argv[1] == "1048576":
+    args[args.index("--kv-resident") + 1] = "65536"
 profile["drafting"] = sys.argv[2]
 Path("state/active-profile.json").write_text(json.dumps(profile))
 PY

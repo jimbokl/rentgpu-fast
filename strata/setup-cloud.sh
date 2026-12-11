@@ -15,6 +15,14 @@ trunk=qwen4-abliterated-q3-trunk40.gguf
 mkdir -p "$model_dir" build bin cache/wide64-200k-spill control logs state
 log(){ printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 verify(){ echo "$2  $1" | sha256sum --status -c -; }
+device=$(nvidia-smi --query-gpu=compute_cap,memory.total,memory.free,driver_version --format=csv,noheader,nounits)
+arch=$(printf '%s\n' "$device" | head -n1 | cut -d, -f1 | tr -d '.\r ')
+[[ "$arch" =~ ^[0-9]{2,3}$ ]] || { log 'Не удалось определить CUDA compute capability. Скачивание весов отменено.'; exit 1; }
+log "Перед скачиванием (compute_cap, VRAM total/free MiB, driver): $device"
+if [[ -r /proc/meminfo ]]; then awk '/^(MemAvailable|SwapTotal|SwapFree):/ { print }' /proc/meminfo; fi
+for resource in memory.max memory.current memory.swap.max; do
+  if [[ -r "/sys/fs/cgroup/$resource" ]]; then printf '%s: %s\n' "$resource" "$(cat "/sys/fs/cgroup/$resource")"; fi
+done
 fetch(){
   local url="$1" file="$2" hash="$3"
   if [[ -f "$file" ]] && verify "$file" "$hash"; then return; fi
@@ -96,7 +104,6 @@ wait "$tools"
 (
   export LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
   nvcc_path=$(find_nvcc)
-  arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.\r ')
   log "Building exact Wide-64 revision for sm_$arch with $nvcc_path"
   jobs=$(nproc)
   if ((jobs > 8)); then jobs=8; fi

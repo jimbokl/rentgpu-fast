@@ -8,8 +8,10 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 MODEL = "qwen4-35b-a3b-abliterated-q3-strata-1m"
-CONTEXTS = (32768, 65536, 131072, 204800)
+MILLION_CONTEXT = 1048576
+CONTEXTS = (32768, 65536, 131072, 204800, MILLION_CONTEXT)
 DEEP_ROWS = 6733  # Same request as the historical 195,305-token Seppia run.
+MIN_RECALL_TOKENS = {"recall-196k": 190000, "recall-1m": 980000}
 SEED = 1729
 NOVEL = [
     ("prose", "Напиши деловым русским языком самостоятельный текст на 700 слов о том, как организовать работу небольшой мастерской с недельным планированием. Приведи три конкретных примера и разберись с исключениями."),
@@ -124,6 +126,15 @@ def edit_case():
 def recall_case(records, marker):
     return f"Keeper code is {marker}. Memorize it.\n" + prefix(records) + "\nRepeat the keeper code only."
 
+
+def million_token_recall():
+    rows = prefix(34500).splitlines()
+    markers = ("KALIN-437-BRAVO", "NORD-892-DELTA", "RIVER-516-OMEGA")
+    for index, position in enumerate((16, len(rows) // 2, len(rows) - 16), 1):
+        rows[position] = f"Keeper code {index} is {markers[index - 1]}."
+    rows.append("Return keeper codes 1, 2 and 3 in that order, separated by commas without spaces. Output only the codes.")
+    return "\n".join(rows), ",".join(markers)
+
 TOOLS = [{"type": "function", "function": {"name": "read",
           "description": "Read the requested fixture file.",
           "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
@@ -159,7 +170,7 @@ def verify_tool_call(output):
         return False
 
 
-def cases(rounds, deep, replays):
+def cases(rounds, deep, replays, context):
     yield "warmup", None, request_body(user("Reply with the exact string WARMUP-203 and nothing else."), 32), exact("WARMUP-203")
     for run in range(1, rounds + 1):
         for label, prompt in NOVEL:
@@ -174,7 +185,10 @@ def cases(rounds, deep, replays):
     messages = tool_history("The exact fixture value is BB-CHECK-4821.")
     messages[0]["content"] = "Read fixture.txt and return its exact value only. If the tool already returned the value, answer using that result."
     yield "tool-result", None, request_body(messages, 128, tool_options), exact("BB-CHECK-4821")
-    if deep:
+    if deep and context == MILLION_CONTEXT:
+        prompt, expected = million_token_recall()
+        yield "recall-1m", None, request_body(user(prompt), 64), exact(expected)
+    elif deep:
         marker = "KALIN-437-BRAVO"
         yield "recall-196k", None, request_body(user(recall_case(DEEP_ROWS, marker)), 32), exact(marker)
     for i, case in enumerate(replays, 1):
@@ -233,8 +247,9 @@ def execute(args, suite, engine, note):
             note({"kind": "error", "case": key, "error": type(error).__name__})
             raise RuntimeError(f"Request {key['kind']} failed ({error}).") from None
         correct = quality[1](output) if quality else None
-        if key["kind"] == "recall-196k":
-            correct = correct and 190000 <= data["prompt_tokens"] < args.context
+        minimum = MIN_RECALL_TOKENS.get(key["kind"])
+        if minimum is not None:
+            correct = correct and minimum <= data["prompt_tokens"] <= args.context - body["max_tokens"]
         row = {**key, **data, "correct": correct, "finish": output["finish_reason"],
                "sse_ttft_s": output["sse_ttft_s"], "wall_s": output["wall_s"],
                "usage_completion": output["usage"].get("completion_tokens")}
@@ -271,13 +286,15 @@ def main():
             or endpoint.username or endpoint.query or endpoint.fragment or endpoint.path not in ("", "/")):
         parser.error("Use a loopback API base without a path, for example http://127.0.0.1:18098")
     args.base = args.base.rstrip("/")
-    if args.rounds < 1 or args.timeout < 1 or (args.deep and args.context != 204800):
-        parser.error("Use positive rounds and timeout. --deep requires context 204800.")
+    if args.rounds < 1 or args.timeout < 1 or (args.deep and args.context not in (204800, MILLION_CONTEXT)):
+        parser.error("Use positive rounds and timeout. --deep requires context 204800 or 1048576.")
+    if args.context == MILLION_CONTEXT and engine != "strata":
+        parser.error("The 1M RentGPU Fast profile requires Strata.")
     if args.guard and engine != "seppia":
         parser.error("--guard is specific to Seppia")
     try:
         replays = load_replays(args.replay, args.context) if args.replay else []
-        suite = list(cases(args.rounds, args.deep, replays))
+        suite = list(cases(args.rounds, args.deep, replays, args.context))
         with args.log.open("x", encoding="utf-8") as log:
             def note(row):
                 line = json.dumps({**row, "profile": args.profile}, ensure_ascii=False)

@@ -2,10 +2,19 @@ import { z } from "zod";
 
 export const dashboard = "https://teraferma.io/kabinet/#servers";
 export const tokenSettings = "https://teraferma.io/kabinet/#settings";
-export const gpu = "rtx-4090";
+export const gpuModelSchema = z.enum(["rtx-3090", "rtx-4090", "rtx-5090"]);
+export type GpuModel = z.infer<typeof gpuModelSchema>;
+export const defaultGpu: GpuModel = "rtx-4090";
+export const gpuProfiles = {
+  "rtx-3090": { label: "RTX 3090", vram: 24, hourlyCap: 70 },
+  "rtx-4090": { label: "RTX 4090", vram: 24, hourlyCap: 70 },
+  "rtx-5090": { label: "RTX 5090", vram: 32, hourlyCap: 110 },
+} as const;
+export function supportsGpu(engine: "strata" | "seppia", gpu: GpuModel) {
+  return engine === "strata" || gpu === defaultGpu;
+}
 export const template = "pytorch";
 export const diskGb = 80;
-export const catalogCap = 70;
 export const weightsBytes = 30_881_001_760;
 export const draftBytes = 790_328_424;
 const plannedHours = 4;
@@ -32,7 +41,7 @@ export const instanceSchema = z.object({
 });
 export type Instance = z.infer<typeof instanceSchema>;
 const offerSchema = z.object({
-  id: z.number().int().positive(), gpu: z.literal(gpu), num_gpus: z.literal(1), vram: z.number(),
+  id: z.number().int().positive(), gpu: gpuModelSchema, num_gpus: z.literal(1), vram: z.number(),
   verified: z.boolean(), reliability: z.number(), disk: z.number(), cuda: z.coerce.number(),
   price: z.number().positive(), disk_rub: z.number().nonnegative().nullish(), net_down: z.number().nullish(), traffic_rub: z.number().nonnegative().nullish(),
 });
@@ -74,19 +83,20 @@ export function teraferma(token: string, signal: AbortSignal) {
     async list() {
       return z.object({ instances: z.array(instanceSchema) }).parse(await request("/instances")).instances;
     },
-    async compatibleOffers(disk: number, minMbps: number, downloadGb: number) {
+    async compatibleOffers(gpu: GpuModel, disk: number, minMbps: number, downloadGb: number) {
       const catalog = z.object({ offers: z.array(z.unknown()) }).parse(await request(`/offers?gpu=${gpu}&count=1`));
+      const profile = gpuProfiles[gpu];
       const extraDisk = Math.max(0, disk - 60);
       const offers = catalog.offers.flatMap(raw => {
         const offer = offerSchema.safeParse(raw);
-        if (!offer.success) return [];
+        if (!offer.success || offer.data.gpu !== gpu) return [];
         const { id, verified, cuda, vram, net_down, reliability } = offer.data;
         const diskRate = extraDisk ? offer.data.disk_rub : 0;
         const trafficRate = offer.data.traffic_rub;
-        if (!verified || cuda < 12.8 || vram < 24 || offer.data.disk < disk || net_down == null || net_down < minMbps || diskRate == null || trafficRate == null) return [];
+        if (!verified || cuda < 12.8 || vram < profile.vram || offer.data.disk < disk || net_down == null || net_down < minMbps || diskRate == null || trafficRate == null) return [];
         const diskHourlyRub = extraDisk * diskRate;
         const hourlyRub = offer.data.price + diskHourlyRub;
-        if (hourlyRub > catalogCap) return [];
+        if (hourlyRub > profile.hourlyCap) return [];
         return [{ id, reliability, networkMbps: net_down, hourlyRub, diskHourlyRub, trafficRate, downloadRub: trafficRate * downloadGb }];
       });
       const expectedCost = (offer: (typeof offers)[number]) => offer.hourlyRub * plannedHours + offer.downloadRub;

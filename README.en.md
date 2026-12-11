@@ -14,13 +14,13 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your Teraferma account.
 2. Open **RentGPU Fast** in BB and save your Teraferma API token.
-3. Use **Контекстное окно** next to the engine picker to save a 32K, 64K, 128K or 200K context for the next rental. In **Настройки модели**, choose the output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
+3. Use **Видеокарта** and **Контекстное окно** next to the engine picker. Strata offers RTX 3090, 4090 and 5090. Seppia uses RTX 4090. Both engines offer 32K, 64K, 128K and 200K. Strata also offers an experimental 1M option with KV streaming. In **Настройки модели**, choose the output cap, default temperature and DFlash2 setting. Click **Проверить цену** to check the balance, local setup, and current price before renting.
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
 The estimate includes one hour of GPU and disk plus transfer for about 30.88 GB of model weights. Enabling DFlash2 adds 0.79 GB of draft weights. Additional downloads may cost extra. The plugin checks the live catalog again on start. To check the price from a terminal, run `bb plugin rpc call tera-qwen-slot preflight --json`. The local API is `http://127.0.0.1:18098/v1` during a rental.
 
-To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with `uv` installed and open the provider and model picker in a new BB chat. Freehand has a hand icon and lists **Qwen4 35B · Freehand**. It connects to the same loopback endpoint via ACP and runs commands with your account's permissions. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md)
+To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with `uv` installed. For **OpenCode · RentGPU Fast**, run `./install-opencode.sh`. Select the harness from the provider and model picker in a new BB chat. Both harnesses connect to the same loopback endpoint via ACP. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/)
 
 The Teraferma balance appears at the top of the panel and in its chat tab. It refreshes once on plugin startup and about every 30 seconds during a rental, pausing after two consecutive checks with the same balance. A new rental or a manual refresh that finds a change resumes polling. The panel reads the balance when you click **Обновить**, check the price, or after a confirmed stop. It also shows decode speed, time to first token, API-reported input and output tokens, request counts, rental and transfer charges, and GPU power, utilization, temperature and VRAM. GPU energy is estimated over intervals with readings. [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/)
 

@@ -6,9 +6,9 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { contextWindows, defaultGeneration, generationSchema, withContext, type Generation } from "./generation.ts";
+import { contextWindows, defaultGeneration, generationSchema, supportsContext, withContext, type Generation } from "./generation.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, type Gpu } from "./inference.ts";
-import { catalogCap, dashboard, diskGb, draftBytes, gpu, teraferma, template, tokenSettings, weightsBytes, TerafermaError, type Instance } from "./teraferma.ts";
+import { dashboard, defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, tokenSettings, weightsBytes, TerafermaError, type Instance } from "./teraferma.ts";
 
 const run = promisify(execFile);
 const host = "root@teraferma.io";
@@ -16,6 +16,7 @@ const key = `${homedir()}/.ssh/teraferma_qwen4_ed25519`;
 const assets = `${homedir()}/.local/share`;
 const piConfig = `${assets}/rentgpu-fast/install-model.py`;
 const freehandDir = `${assets}/rentgpu-fast/freehand`;
+const opencodeDir = `${assets}/rentgpu-fast/opencode`;
 const modelId = "qwen4-35b-a3b-abliterated-q3-strata-1m";
 const engineSchema = z.enum(["seppia", "strata"]);
 const engineFiles = {
@@ -36,6 +37,7 @@ const stopRetryDelay = 30_000;
 const balanceInterval = 30_000;
 const meterKey = "rental-meter";
 const optionsKey = "generation-options";
+const gpuModelKey = "gpu-model";
 type Drafting = "dflash2" | "off";
 const inspectSetup = (remoteDir: string, drafting: Drafting) => `mkdir -p ${remoteDir}/logs
 cd ${remoteDir}
@@ -55,7 +57,7 @@ const rentalSchema = z.object({
   rebuild: z.literal(true).optional(), minMbps: z.number().optional(), verified: z.boolean().optional(),
   idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
-  generation: generationSchema.optional(), stopAttemptedAt: z.number().optional(),
+  generation: generationSchema.optional(), gpuModel: gpuModelSchema.optional(), stopAttemptedAt: z.number().optional(),
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
@@ -75,7 +77,7 @@ const strataMetricsSchema = z.object({ requests: z.array(z.object({
 const meterSchema = z.object({ id: z.number().int().positive(), inference: inferenceSchema, gpu: gpuSchema.nullable() });
 const statusSchema = z.object({
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
-  engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(),
+  engine: engineSchema.nullable(), canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   generation: generationSchema, inference: inferenceSchema, gpu: gpuSchema.nullable(),
   phase: z.enum(["off", "starting", "restoring", "loading", "ready", "reconnecting", "stopping"]), canStop: z.boolean(), saving: z.boolean(),
   download: z.number().min(0).max(1).nullable(),
@@ -89,6 +91,7 @@ export const rpcContract = defineRpcContract({
   status: { input: z.null(), output: statusSchema },
   refresh_balance: { input: z.null(), output: statusSchema },
   configure: { input: tokenSchema, output: statusSchema },
+  set_gpu: { input: gpuModelSchema, output: statusSchema },
   set_context: { input: z.literal(contextWindows), output: statusSchema },
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
@@ -115,7 +118,7 @@ async function ready(context: number, signal: AbortSignal) {
   } catch { return false; }
 }
 
-const matching = (srv: Instance) => srv.status !== "stopped" && srv.gpu === gpu && srv.gpu_count === 1 && srv.template === template;
+const matching = (srv: Instance) => srv.status !== "stopped" && gpuModelSchema.safeParse(srv.gpu).success && srv.gpu_count === 1 && srv.template === template;
 const describe = (error: unknown) => error instanceof Error ? error.message : "Тераферма недоступна.";
 
 export default async function plugin(bb: BbPluginApi) {
@@ -147,11 +150,46 @@ export default async function plugin(bb: BbPluginApi) {
       installUrl: "https://github.com/jimbokl/rentgpu-fast#выбор-харнесса",
     },
   });
+  bb.providers.register({
+    id: "rentgpu-opencode",
+    displayName: "OpenCode · RentGPU Fast",
+    family: "acp",
+    experimental_bridgeOptions: {
+      acpDialect: "acp",
+      acpLaunchSpec: {
+        displayName: "OpenCode · RentGPU Fast",
+        command: `${opencodeDir}/runtime/node_modules/.bin/opencode`,
+        args: ["acp"],
+        env: {
+          OPENCODE_CONFIG: `${opencodeDir}/config/opencode.json`,
+          OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+          XDG_CONFIG_HOME: `${opencodeDir}/xdg-config`,
+          XDG_CACHE_HOME: `${opencodeDir}/cache`,
+          XDG_DATA_HOME: `${opencodeDir}/data`,
+          XDG_STATE_HOME: `${opencodeDir}/state`,
+        },
+      },
+    },
+    maintenance: { health: true },
+    capabilities: {
+      supportsServiceTier: false, supportsNativeUserQuestion: false, fork: "none", supportsManualCompaction: false,
+      supportsThreadArchive: false, supportsThreadRename: false, permissionModes: ["full"], reasoningLevels: ["none"],
+    },
+    composerActions: [],
+    models: { scope: "host", fallback: [{ id: "acp-default", displayName: "Qwen4 35B · OpenCode",
+      description: "Модель текущей аренды", isDefault: true, defaultReasoningEffort: "none", supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Настройки генерации RentGPU Fast" }] }] },
+    strings: {
+      signInHint: "Установите OpenCode через ./install-opencode.sh, затем запустите аренду.",
+      expiredHint: "Проверьте готовность модели в панели RentGPU Fast.",
+      installUrl: "https://github.com/jimbokl/rentgpu-fast#выбор-харнесса",
+    },
+  });
   const settings = bb.settings.define({ apiToken: { type: "string", label: "API-токен Терафермы", secret: true } });
   let token = (await settings.get()).apiToken;
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
+  let selectedGpu = gpuModelSchema.safeParse(await bb.storage.kv.get(gpuModelKey)).data ?? defaultGpu;
   const canUseStrata = await access(`${engineFiles.strata.local}/profile.json`).then(() => true, () => false);
   const old = z.object({ port: z.number().int().min(1).max(65535), url: z.string() }).safeParse(await bb.storage.kv.get("hour-slot"));
   const oldId = old.success ? /^https:\/\/teraferma\.io\/kabinet\/#server\/(\d{1,12})$/.exec(old.data.url)?.[1] : undefined;
@@ -291,6 +329,7 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       configured: Boolean(token), invalidToken, ready: isReady, active: activity.active,
       engine: rental ? rental.engine ?? "strata" : null, canUseStrata, metrics,
+      gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : generation, inference: proxy.inference(), gpu: gpuMetrics,
       phase: rental?.stopping ? "stopping" : !rental ? "off" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild), download, serverId: rental?.id ?? displayedInstance?.id ?? null,
@@ -456,7 +495,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (legacyId !== null) {
       const legacy = await client.get(legacyId);
       if (legacy.status === "stopped") previousInstance = legacy;
-      else if (matching(legacy)) {
+      else if (matching(legacy) && legacy.gpu === defaultGpu) {
         const stopping = legacy.note?.startsWith("Сохраняем папку") ? "manual" : undefined;
         await store({ id: legacyId, requestedAt: Date.now(), ...(stopping && { stopping, verified: true, stopAttemptedAt: Date.now() }) });
       }
@@ -465,7 +504,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!rental) return;
     if (!rental.id) {
-      const active = (await client.list()).filter(matching);
+      const active = (await client.list()).filter(srv => matching(srv) && srv.gpu === (rental?.gpuModel ?? defaultGpu));
       const requestTime = rental.requestedAt;
       const found = active.filter(srv => srv.created_at == null || Date.parse(srv.created_at) >= requestTime - 10_000);
       if (found.length === 1) await store({ ...rental, id: found[0].id });
@@ -489,6 +528,7 @@ export default async function plugin(bb: BbPluginApi) {
         && stopped.cost_rub === 0 && stopped.traffic_rub === 0 ? rental.offerId : undefined;
       const minMbps = rental.minMbps;
       const engine = rental.engine;
+      const retryGpu = rental.gpuModel ?? defaultGpu;
       const previousGeneration = rental.generation ?? defaultGeneration;
       previousInstance = stopped;
       lastStop = rental.stopping === "network" ? null : rental.stopping ?? null;
@@ -508,8 +548,8 @@ export default async function plugin(bb: BbPluginApi) {
       else void refreshBalance(true);
       if (retryOffer !== undefined) {
         try {
-          await start({ rebuild: true, minMbps, engine }, retryOffer, previousGeneration);
-          message = "Тераферма выдала медленную машину. Проверяем следующее предложение RTX 4090.";
+          await start({ rebuild: true, minMbps, engine }, retryOffer, previousGeneration, retryGpu);
+          message = `Тераферма выдала медленную машину. Проверяем следующее предложение ${gpuProfiles[retryGpu].label}.`;
         } catch (error) {
           handleError(error);
           message = `${networkFailure} ${message}`;
@@ -528,6 +568,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (!rental) return;
     if (rental.stopping) {
       if (!["stopping", "saving", "stopped"].includes(instance.status)) await sendStop(rental);
+      return;
+    }
+    if (!rental.verified && instance.gpu && instance.gpu !== (rental.gpuModel ?? defaultGpu)) {
+      setupFailure = `Тераферма выдала другую модель GPU вместо ${gpuProfiles[rental.gpuModel ?? defaultGpu].label}. Аренда останавливается.`;
+      await requestStop("setup");
       return;
     }
     const mbps = instance.specs?.net_down_mbps;
@@ -575,21 +620,24 @@ export default async function plugin(bb: BbPluginApi) {
   };
   settings.onChange(value => { setToken(value.apiToken); void refreshBalance(); poll(); });
 
-  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, dflash: boolean, excludedOffer?: number) {
+  async function prepareStart(options: z.infer<typeof rebuildSchema> | null, model: Generation, gpu = selectedGpu, excludedOffer?: number) {
     if (rental || legacyId) throw new Error("BB уже управляет арендой Терафермы.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = options?.engine ?? "strata";
+    if (!supportsContext(engine, model.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
+    if (!supportsGpu(engine, gpu)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
+    const hardware = gpuProfiles[gpu];
     const config = engineFiles[engine];
     try { await Promise.all([access(key), access(piConfig), ...config.files.map(file => access(`${config.local}/${file}`))]); }
     catch { throw new Error("Не готовы SSH-ключ или файлы запуска. Выполните ./install.sh из rentgpu-fast перед арендой."); }
     const client = api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const downloadGb = (weightsBytes + (dflash ? draftBytes : 0)) / 1e9;
-    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(diskGb, minMbps, downloadGb), readAccount()]);
-    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда RTX 4090 с PyTorch. Проверьте её перед новым запуском.");
+    const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
+    const [existing, catalog, account] = await Promise.all([client.list(), client.compatibleOffers(gpu, diskGb, minMbps, downloadGb), readAccount()]);
+    if (existing.some(matching)) throw new Error("В кабинете уже есть аренда поддерживаемой GPU с PyTorch. Проверьте её перед новым запуском.");
     if (!account.verified || !account.ssh_key_set) throw new Error("Проверьте подтверждение почты и SSH-ключ в настройках Терафермы.");
     const offers = catalog.filter(offer => offer.id !== excludedOffer);
-    if (!offers.length) throw new Error(`Свободной RTX 4090 от ${minMbps} Мбит/с до ${catalogCap} ₽/ч с указанными тарифами сейчас нет.`);
+    if (!offers.length) throw new Error(`Свободной ${hardware.label} от ${minMbps} Мбит/с до ${hardware.hourlyCap} ₽/ч с указанными тарифами сейчас нет.`);
     const costForFirstHour = (offer: (typeof offers)[number]) => offer.hourlyRub + offer.downloadRub;
     const affordable = offers.filter(offer => costForFirstHour(offer) <= account.balance_rub);
     affordable.sort((a, b) => Number(b.networkMbps >= defaultMinMbps) - Number(a.networkMbps >= defaultMinMbps));
@@ -604,9 +652,9 @@ export default async function plugin(bb: BbPluginApi) {
     } };
   }
 
-  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation) {
+  async function start(options: z.infer<typeof rebuildSchema> | null, excludedOffer?: number, model = generation, gpu = selectedGpu) {
     if (rental || legacyId) return readStatus();
-    const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model.dflash, excludedOffer);
+    const { client, engine, minMbps, affordable, preview } = await prepareStart(options, model, gpu, excludedOffer);
     if (preview.problem) throw new Error(preview.problem);
     await syncPi(model);
     proxy.setGeneration(model);
@@ -625,7 +673,7 @@ export default async function plugin(bb: BbPluginApi) {
     lastAutoStop = 0;
     for (const offer of affordable.slice(0, 5)) {
       const pending: Rental = {
-        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model,
+        requestedAt: Date.now(), minMbps, rebuild: true, offerId: offer.id, engine, generation: model, gpuModel: gpu,
         ...(excludedOffer !== undefined && { retriedNetwork: true }),
       };
       await store(pending);
@@ -635,7 +683,7 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       } catch (error) {
         if (error instanceof TerafermaError && error.offerUnavailable) {
-          message = "Машину уже заняли. Пробуем следующее предложение RTX 4090.";
+          message = `Машину уже заняли. Пробуем следующее предложение ${gpuProfiles[gpu].label}.`;
           continue;
         }
         if (error instanceof TerafermaError && error.status < 500 && ![408, 409, 429].includes(error.status)) await store(null);
@@ -643,7 +691,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     await store(null);
-    throw new Error("Доступные RTX 4090 уже заняли. Тераферма не создала аренду, можно повторить поиск.");
+    throw new Error(`Доступные ${gpuProfiles[gpu].label} уже заняли. Тераферма не создала аренду, можно повторить поиск.`);
   }
   const safely = async (operation: () => Promise<unknown>) => exclusive(async () => {
     try { await operation(); } catch (error) { handleError(error); }
@@ -672,10 +720,16 @@ export default async function plugin(bb: BbPluginApi) {
       message = null;
       poll();
     }),
+    set_gpu: gpu => safely(async () => {
+      if (rental || legacyId) throw new Error("Выбрать карту можно между арендами.");
+      await bb.storage.kv.set(gpuModelKey, gpu);
+      selectedGpu = gpu;
+      message = null;
+    }),
     set_context: context => safely(() => saveGeneration(withContext(generation, context))),
     generation: value => safely(() => saveGeneration(value)),
     preflight: options => exclusive(async () => {
-      try { return (await prepareStart(options, options?.dflash ?? generation.dflash)).preview; }
+      try { return (await prepareStart(options, { ...generation, dflash: options?.dflash ?? generation.dflash })).preview; }
       catch (error) {
         if (error instanceof TerafermaError && error.status === 401) invalidToken = true;
         return { offer: null, problem: describe(error) };
@@ -684,14 +738,17 @@ export default async function plugin(bb: BbPluginApi) {
     start: options => safely(() => start(options)),
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
+      if (!supportsContext(engine, generation.context)) throw new Error("Для окна 1M выберите Strata. В профиле Seppia доступны окна до 200K.");
       const current = await api().get(id);
       const created = Date.parse(current.created_at ?? "");
-      if (!matching(current) || !Number.isFinite(created) || Date.now() - created > 900_000) throw new Error("Подключить можно недавно созданную аренду RTX 4090 с PyTorch.");
+      const gpu = gpuModelSchema.safeParse(current.gpu);
+      if (!gpu.success || !matching(current) || !Number.isFinite(created) || Date.now() - created > 900_000) throw new Error("Подключить можно недавно созданную аренду поддерживаемой GPU с PyTorch.");
+      if (!supportsGpu(engine, gpu.data)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
       const config = engineFiles[engine];
       await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]);
       await syncPi(generation);
       proxy.setGeneration(generation);
-      await store({ id, requestedAt: created, rebuild: true, minMbps, engine, generation });
+      await store({ id, requestedAt: created, rebuild: true, minMbps, engine, generation, gpuModel: gpu.data });
       instance = current;
       message = null;
       poll();

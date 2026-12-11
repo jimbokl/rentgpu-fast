@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { contextWindows, withContext } from "./generation";
+import { contextWindows, longStrataContext, supportsContext, withContext } from "./generation";
+import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import type { rpcContract } from "./server";
 
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
@@ -9,10 +10,10 @@ type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
 type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
-  starting: "Тераферма подбирает и запускает RTX 4090",
+  starting: "Тераферма подбирает и запускает сервер",
   restoring: "Тераферма восстанавливает рабочую папку",
   loading: "Qwen4 загружает модель",
-  ready: "Qwen4 готова. В выборе провайдера чата доступны Pi и Microsoft Freehand.",
+  ready: "Qwen4 готова. Выберите Pi, Freehand или OpenCode в чате BB.",
   reconnecting: "BB восстанавливает SSH-туннель",
   stopping: "Тераферма сохраняет папку и останавливает сервер",
 };
@@ -20,7 +21,7 @@ const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const balanceMoney = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
 const balanceDate = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const tokens = new Intl.NumberFormat("ru-RU");
-const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K" };
+const contextLabels: Record<Generation["context"], string> = { 32768: "32K", 65536: "64K", 131072: "128K", 204800: "200K", [longStrataContext]: "1M" };
 function countdown(until: number, now: number) {
   const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -47,13 +48,13 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "preflight" | "refresh_balance" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_gpu" | "preflight" | "refresh_balance" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
   const options = status && (draft && status.phase === "off" ? withContext(draft, status.generation.context) : status.generation);
-  async function act(action: NonNullable<typeof busy>, context?: Generation["context"]) {
+  async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | GpuModel) {
     setBusy(action);
     setError("");
     try {
@@ -63,7 +64,12 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         return;
       }
       if (action === "set_context") {
-        if (context !== undefined) setStatus(await rpc.call("set_context", context));
+        if (typeof value === "number") setStatus(await rpc.call("set_context", value));
+        return;
+      }
+      if (action === "set_gpu") {
+        setPreflight(null);
+        if (typeof value === "string") setStatus(await rpc.call("set_gpu", value));
         return;
       }
       if (action === "start" || action === "configure") setPreflight(null);
@@ -89,6 +95,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const control = "mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm disabled:opacity-50";
   const needsToken = status && (!status.configured || status.invalidToken);
   const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
+  const contextFits = !status || supportsContext(status.engine ?? engine, status.generation.context);
+  const gpuFits = !status || supportsGpu(status.engine ?? engine, status.gpuModel);
   const inference = status?.inference;
   const gpu = status?.gpu;
   const totalRub = status && (status.costRub ?? 0) + (status.trafficRub ?? 0);
@@ -115,18 +123,36 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           <option value="seppia">Seppia · эксперимент</option>
         </select>
       </label>}
+      <label className="min-w-0 flex-1 basis-36">Видеокарта
+        <select className={control} value={status.gpuModel} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
+          const gpu = gpuModelSchema.safeParse(event.target.value);
+          if (gpu.success && gpu.data !== status.gpuModel) void act("set_gpu", gpu.data);
+        }}>
+          {gpuModelSchema.options.map(gpu => (
+            <option key={gpu} value={gpu} disabled={!supportsGpu(status.engine ?? engine, gpu)}>
+              {gpuProfiles[gpu].label} · {gpuProfiles[gpu].vram} ГБ
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="min-w-0 flex-1 basis-36">Контекстное окно
         <select className={control} value={status.generation.context} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
           const context = contextWindows.find(limit => String(limit) === event.target.value);
           if (context !== undefined && context !== status.generation.context) void act("set_context", context);
         }}>
-          {contextWindows.map(limit => <option key={limit} value={limit}>{contextLabels[limit]} · {tokens.format(limit)} токенов</option>)}
+          {contextWindows.map(limit => (
+            <option key={limit} value={limit} disabled={!supportsContext(status.engine ?? engine, limit)}>
+              {contextLabels[limit]} · {tokens.format(limit)} токенов
+            </option>
+          ))}
         </select>
       </label>
     </div>}
+    {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
+    {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна 1M выберите Strata. Профиль Seppia поддерживает окна до 200K.</p>}
     <div className="my-5 flex flex-wrap gap-2">
-      <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || Boolean(busy)}>Запустить сервер и начать работать</button>
-      {canStart && <button className={button} onClick={() => void act("preflight")} disabled={Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
+      <button className={`${button} bg-primary text-primary-foreground`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>
+      {canStart && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       <button className={button} onClick={() => void act("stop")} disabled={!status?.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>
       {status?.canStop && <button className={button} onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>

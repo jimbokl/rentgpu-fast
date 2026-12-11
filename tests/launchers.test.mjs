@@ -124,7 +124,7 @@ test("Seppia passes the selected context and no draft model when DFlash2 is off"
   assert.doesNotMatch(captured, /--drafter-path/);
 });
 
-test("Strata starts without a draft pack and records a crashed control process", async t => {
+test("Strata streams KV at 1M, starts without a draft pack and records a crashed control process", async t => {
   const { root, env, script } = await sandbox(t, "strata");
   for (const dir of ["bin", "control"]) await mkdir(join(root, dir));
   await writeFile(join(root, "stub", "curl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -134,9 +134,10 @@ test("Strata starts without a draft pack and records a crashed control process",
   const reference = await readFile(shell("strata/profile.json"), "utf8");
   await writeFile(join(root, "profile.json"), reference);
   const path = await script("strata/start-cloud.sh");
-  execFileSync("bash", [path, String(options.context), "off"], { env });
+  execFileSync("bash", [path, "1048576", "off"], { env });
   const profile = JSON.parse(await readFile(join(root, "state", "active-profile.json"), "utf8"));
-  assert.equal(profile.args[profile.args.indexOf("--max-context") + 1], String(options.context));
+  assert.equal(profile.args[profile.args.indexOf("--max-context") + 1], "1048576");
+  assert.equal(profile.args[profile.args.indexOf("--kv-resident") + 1], "65536");
   assert.equal(profile.drafting, "off");
   assert.equal(await readFile(join(root, "profile.json"), "utf8"), reference);
   let failure = "";
@@ -147,7 +148,7 @@ test("Strata starts without a draft pack and records a crashed control process",
   assert.match(failure, /код 12/);
 });
 
-test("syncs the Pi model and dedicated Freehand defaults", async t => {
+test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t => {
   const { root, env } = await sandbox(t, "clients");
   const pi = join(root, "pi");
   const run = args => execFileSync("python3", [fileURLToPath(shell("install-model.py")), ...args], { env: { ...env, HOME: root, PI_CODING_AGENT_DIR: pi } });
@@ -165,4 +166,13 @@ test("syncs the Pi model and dedicated Freehand defaults", async t => {
   assert.equal(freehand.provider, "openai-chat");
   assert.equal(freehand.context_window, options.context);
   assert.equal(freehand.max_output_tokens, options.maxTokens);
+  run(["--context", "1048576", "--max-tokens", String(options.maxTokens)]);
+  assert.equal(JSON.parse(await readFile(piFile, "utf8")).providers["teraferma-qwen4"].models[0].contextWindow, 1048576);
+  assert.equal(JSON.parse(await readFile(join(root, ".local", "share", "rentgpu-fast", "freehand", "data", "config.json"), "utf8")).context_window, 1048576);
+  const opencode = JSON.parse(await readFile(join(root, ".local", "share", "rentgpu-fast", "opencode", "config", "opencode.json"), "utf8"));
+  const model = JSON.parse(await readFile(piFile, "utf8")).providers["teraferma-qwen4"].models[0].id;
+  assert.deepEqual(opencode.enabled_providers, ["rentgpu"]);
+  assert.equal(opencode.model, `rentgpu/${model}`);
+  assert.equal(opencode.provider.rentgpu.options.baseURL, "http://127.0.0.1:18098/v1");
+  assert.deepEqual(opencode.provider.rentgpu.models[model].limit, { context: 1048576, output: options.maxTokens });
 });

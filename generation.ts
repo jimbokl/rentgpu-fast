@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-export const contextWindows = [32768, 65536, 131072, 204800] as const;
+export const longStrataContext = 1048576;
+export const contextWindows = [32768, 65536, 131072, 204800, longStrataContext] as const;
 export const generationSchema = z.object({
   context: z.literal(contextWindows),
   maxOutput: z.number().int().min(128).max(32768),
@@ -9,6 +10,10 @@ export const generationSchema = z.object({
 }).refine(value => value.maxOutput < value.context, { path: ["maxOutput"], message: "Лимит ответа должен быть меньше контекстного окна." });
 export type Generation = z.infer<typeof generationSchema>;
 export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
+
+export function supportsContext(engine: "strata" | "seppia", context: Generation["context"]) {
+  return engine === "strata" || context !== longStrataContext;
+}
 
 export function withContext(options: Generation, context: Generation["context"]): Generation {
   return { ...options, context, maxOutput: options.maxOutput >= context ? 16384 : options.maxOutput };

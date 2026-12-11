@@ -16,7 +16,7 @@ FENCE = chr(96) * 3
 
 
 @contextlib.contextmanager
-def fixture(engine, bad_edit=False):
+def fixture(engine, bad_edit=False, context=204800):
     class Fixture(BaseHTTPRequestHandler):
         last = None
         requests = []
@@ -32,7 +32,7 @@ def fixture(engine, bad_edit=False):
 
         def do_GET(self):
             if self.path == "/health":
-                value = {"loaded": True, "model": MODEL, "max_context": 204800}
+                value = {"loaded": True, "model": MODEL, "max_context": context}
             elif self.path == "/metrics" and engine == "strata":
                 value = {"requests": [self.last] if self.last else []}
             elif self.path == "/v1/stats" and engine == "seppia":
@@ -48,6 +48,7 @@ def fixture(engine, bad_edit=False):
             self.requests.append(body)
             prompt = body["messages"][0]["content"]
             tokens = body["max_tokens"]
+            total = 30
             finish = "stop"
             if "WARMUP" in prompt:
                 chunks = [{"content": "WARMUP-203"}]
@@ -62,15 +63,18 @@ def fixture(engine, bad_edit=False):
                 finish = "tool_calls"
             elif "exact value only" in prompt:
                 chunks = [{"content": "BB-CHECK-4821"}]
+            elif "Return keeper codes 1, 2 and 3" in prompt:
+                chunks = [{"content": "KALIN-437-BRAVO,NORD-892-DELTA,RIVER-516-OMEGA"}]
+                total = 1000512
             elif "Keeper code" in prompt:
                 chunks = [{"content": "KALIN-437-BRAVO"}]
+                total = 195305
             elif "private fixture" in prompt:
                 chunks = [{"content": "expected replay answer"}]
             else:
                 chunks = [{"content": "Synthetic long output."}]
                 finish = "length"
             ms = (1000 if engine == "strata" else 600) + len(self.requests)
-            total = 195305 if "Keeper code" in prompt else 30
             if engine == "strata":
                 type(self).last = {"engine_generated": tokens, "decode_ms": ms, "prompt_ms": 100,
                                    "first_engine_token_s": 0.1, "prompt_total": total, "reused": 0}
@@ -97,6 +101,20 @@ def fixture(engine, bad_edit=False):
 class BenchmarksTest(unittest.TestCase):
     def cli(self, name, *args):
         return subprocess.run([sys.executable, ROOT / name, *args], text=True, capture_output=True, timeout=10)
+
+    def test_strata_million_context_runs_a_three_position_check(self):
+        with tempfile.TemporaryDirectory() as output, fixture("strata", context=1048576) as (base, requests):
+            log = Path(output) / "strata-1m.jsonl"
+            result = self.cli("run.py", "strata", base, log, "--context", "1048576", "--rounds", "1", "--deep")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            recall = next(row for row in rows if row["kind"] == "recall-1m")
+            self.assertEqual(recall["prompt_tokens"], 1000512)
+            self.assertTrue(recall["correct"])
+            lines = requests[-1]["messages"][0]["content"].splitlines()
+            self.assertEqual(len(lines), 34501)
+            for i, index in enumerate((16, 17250, 34484), 1):
+                self.assertIn(f"Keeper code {i}", lines[index])
 
     def test_comparison_replays_identical_inputs_and_reports_comment_regression(self):
         with tempfile.TemporaryDirectory() as output:
