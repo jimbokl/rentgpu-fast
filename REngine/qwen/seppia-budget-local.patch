@@ -1,0 +1,14 @@
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -331,6 +331,11 @@
+             finish_tool_loop(res, parsed, model_id_);
+             return;
+         }
++        // Existing Astra Pi sessions request the old 65536-token reasoning budget.
++        if (parsed.thinking_budget_tokens == 65536) {
++            const SchedulerStats load = scheduler_.stats();
++            parsed.thinking_budget_tokens = (load.running || load.waiting) ? 1024 : 3072;
++        }
+         parsed.sampling.constraint =
+             grammar_.create_constraint(parsed.response_format, parsed.prefill_ids, parsed.thinking_budget_tokens);
+     } catch (const BadRequest& e) {

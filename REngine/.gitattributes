@@ -4,3 +4,6 @@
 *.md text eol=lf
 *.json text eol=lf
 *.ps1 text eol=crlf
+*.sh text eol=lf
+*.cpp text eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol

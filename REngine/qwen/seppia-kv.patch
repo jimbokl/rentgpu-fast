@@ -1,0 +1,175 @@
+--- a/src/engine/cuda/session.h
++++ b/src/engine/cuda/session.h
+@@ -8,6 +8,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <span>
+ #include <vector>
+ 
+@@ -50,6 +51,7 @@
+ 
+     std::vector<int32_t> tokens_in_state_;
+     std::vector<int32_t> checkpoint_ids_;
++    std::optional<uint64_t> parked_id_;
+     bool has_checkpoint_ = false;
+     bool drafter_in_step_ = true;
+ };
+--- a/src/engine/cuda/session.cpp
++++ b/src/engine/cuda/session.cpp
+@@ -93,6 +93,8 @@
+     const int n = static_cast<int>(checkpoint_ids_.size());
+     if (n < min_park_tokens_) return false;
+ 
++    if (parked_id_ && store_->meta(*parked_id_)) return true;
++
+     tier::Entry entry;
+     entry.tokens = checkpoint_ids_;
+     entry.runtime_metadata = runtime_.checkpoint_metadata();
+@@ -106,7 +108,8 @@
+         const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
+         src.insert(src.end(), draft_spans.begin(), draft_spans.end());
+     }
+-    return store_->park(std::move(entry), src, runtime_.stream()).has_value();
++    parked_id_ = store_->park(std::move(entry), src, runtime_.stream());
++    return parked_id_.has_value();
+ }
+ 
+ void Session::reset_all() {
+@@ -114,6 +117,7 @@
+     if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
+     tokens_in_state_.clear();
+     checkpoint_ids_.clear();
++    parked_id_.reset();
+     has_checkpoint_ = false;
+     drafter_in_step_ = true;
+ }
+@@ -205,6 +209,7 @@
+                 runtime_.restore_device_checkpoint();
+                 if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
+                 checkpoint_ids_ = parked_meta->entry.tokens;
++                parked_id_ = restore_id;
+                 tokens_in_state_ = checkpoint_ids_;
+                 has_checkpoint_ = true;
+                 drafter_in_step_ = true;
+@@ -259,6 +264,7 @@
+         runtime_.save_device_checkpoint();
+         if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
+         checkpoint_ids_ = tokens_in_state_;
++        parked_id_.reset();
+         has_checkpoint_ = true;
+     }
+ 
+@@ -277,6 +283,7 @@
+     cuda::drain_teardown(runtime_.stream());
+     tokens_in_state_.clear();
+     checkpoint_ids_.clear();
++    parked_id_.reset();
+     has_checkpoint_ = false;
+     drafter_in_step_ = true;
+     try {
+--- a/src/tier/cuda/make.cpp
++++ b/src/tier/cuda/make.cpp
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <limits>
+ #include <memory>
++#include <mutex>
+ #include <stdexcept>
+ #include <utility>
+ #include <vector>
+@@ -21,7 +22,9 @@
+ 
+ class CudaDisk final : public Store {
+   public:
+-    explicit CudaDisk(std::unique_ptr<Store> inner) : inner_(std::move(inner)) {}
++    CudaDisk(std::unique_ptr<Store> inner, std::size_t budget_bytes)
++        : inner_(std::move(inner)),
++          stage_(cuda::try_pin(std::min(k_stage_bytes, budget_bytes))) {}
+ 
+     Kind kind() const noexcept override { return inner_->kind(); }
+ 
+@@ -35,10 +38,9 @@
+     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
+                                  Stream stream) override {
+         const std::size_t total_bytes = validate_spans(src, "CudaDisk", "park");
+-        std::vector<std::byte> host(total_bytes);
+-        if (total_bytes > 0) {
+-            perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
+-        }
++        std::lock_guard lock(stage_mu_);
++        std::unique_ptr<std::byte[]> fallback;
++        const auto host = buffer(total_bytes, fallback, "tier_disk_pageable_d2h");
+         copy_spans_d2h(host.data(), src, stream);
+         if (total_bytes > 0) cuda::sync_download(stream);
+         return inner_->park_bytes(std::move(entry), host);
+@@ -52,12 +54,10 @@
+             throw std::invalid_argument("tier::CudaDisk::restore: dst bytes mismatch payload_bytes");
+         }
+ 
+-        std::vector<std::byte> host(dst_bytes);
++        std::lock_guard lock(stage_mu_);
++        std::unique_ptr<std::byte[]> fallback;
++        const auto host = buffer(dst_bytes, fallback, "tier_disk_pageable_h2d");
+         if (!inner_->restore_bytes(id, host)) return false;
+-
+-        if (dst_bytes > 0) {
+-            perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
+-        }
+         copy_spans_h2d(host.data(), dst, stream);
+         if (dst_bytes > 0) cuda::sync_setup(stream);
+         return true;
+@@ -76,7 +76,19 @@
+     Stats stats() const override { return inner_->stats(); }
+ 
+   private:
++    static constexpr std::size_t k_stage_bytes = std::size_t{128} << 20;
+     std::unique_ptr<Store> inner_;
++    std::mutex stage_mu_;
++    std::optional<cuda::PinnedHost> stage_;
++
++    std::span<std::byte> buffer(std::size_t bytes, std::unique_ptr<std::byte[]>& fallback,
++                                const char* perf_key) {
++        if (bytes == 0) return {};
++        if (stage_ && bytes <= stage_->bytes()) return {stage_->data(), bytes};
++        perf::state().note(perf_key, "disk KV transfer via pageable host buffer");
++        fallback = std::make_unique_for_overwrite<std::byte[]>(bytes);
++        return {fallback.get(), bytes};
++    }
+ };
+ 
+ }
+@@ -89,7 +101,8 @@
+ 
+     auto make_disk_tier = [&]() -> std::unique_ptr<Store> {
+         if (!has_disk) return nullptr;
+-        return std::make_unique<CudaDisk>(disk::open(*settings.disk_dir, disk_budget_bytes, fingerprint));
++        return std::make_unique<CudaDisk>(
++            disk::open(*settings.disk_dir, disk_budget_bytes, fingerprint), disk_budget_bytes);
+     };
+ 
+     std::size_t host_budget_bytes = 0;
+--- a/src/models/qwen4/moe_host.cpp
++++ b/src/models/qwen4/moe_host.cpp
+@@ -1,5 +1,7 @@
+ #include "models/qwen4/moe_host.h"
+ 
++#include "core/host/os.h"
++
+ #include <algorithm>
+ #include <cstdlib>
+ #include <numeric>
+@@ -7,9 +9,9 @@
+ namespace seppia::models::qwen4::moe_host {
+ namespace {
+ 
+-std::size_t max_pinned_moe_bytes() noexcept {
+-    if (const char* env = std::getenv("SEPPIA_MAX_PINNED_MOE_GB"); env && *env) {
+-        const double gb = std::atof(env);
++std::size_t max_pinned_moe_bytes() {
++    if (const auto raw = env::str("SEPPIA_MAX_PINNED_MOE_GB"); !raw.empty()) {
++        const double gb = std::atof(raw.c_str());
+         if (gb > 0.0) return static_cast<std::size_t>(gb * static_cast<double>(std::size_t{1} << 30));
+     }
+ #ifdef _WIN32

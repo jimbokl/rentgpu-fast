@@ -1,0 +1,247 @@
+{
+  "zerocontam": {
+    "strict": {
+      "n": 118,
+      "clusters": 59,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 118,
+      "clusters": 59,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": null
+  },
+  "RE": {
+    "strict": {
+      "n": 382,
+      "clusters": 323,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 380,
+      "clusters": 321,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 262,
+      "clusters": 262,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "O0": {
+    "strict": {
+      "n": 150,
+      "clusters": 150,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 149,
+      "clusters": 149,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 90,
+      "clusters": 90,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "humaneval_track_b": {
+    "strict": {
+      "n": 164,
+      "clusters": 164,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 162,
+      "clusters": 162,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 162,
+      "clusters": 162,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "O2": {
+    "strict": {
+      "n": 150,
+      "clusters": 150,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 150,
+      "clusters": 150,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 91,
+      "clusters": 91,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "O1": {
+    "strict": {
+      "n": 41,
+      "clusters": 41,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 41,
+      "clusters": 41,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 40,
+      "clusters": 40,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "mbpp": {
+    "strict": {
+      "n": 100,
+      "clusters": 100,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 100,
+      "clusters": 100,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 100,
+      "clusters": 100,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "O3": {
+    "strict": {
+      "n": 41,
+      "clusters": 41,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 40,
+      "clusters": 40,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 41,
+      "clusters": 41,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "rentgpu": {
+    "strict": {
+      "n": 3,
+      "clusters": 3,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 3,
+      "clusters": 3,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": null
+  }
+}

@@ -1,0 +1,106 @@
+--- a/src/kernels/dense/dense.h
++++ b/src/kernels/dense/dense.h
+@@ -318,6 +318,9 @@
+ void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
+                       Stream stream);
+ 
++void requantize_q8_int8(const weights::Dense& w, int stride, int8_t* out_i8,
++                        float* out_scales, Stream stream);
++
+ void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
+                        int8_t* out_i8, float* out_scales, Stream stream);
+ 
+--- a/src/kernels/dense/rows.cu
++++ b/src/kernels/dense/rows.cu
+@@ -10,6 +10,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <cstdint>
++#include <type_traits>
+ 
+ namespace seppia::kernels::dense {
+ namespace {
+@@ -350,9 +351,9 @@
+                       pack_bf16x2(f[6] * (rs * cs1.z), f[7] * (rs * cs1.w)));
+ }
+ 
+-template <bool IsFp8, int BlockThreads>
++template <bool IsFp8, int BlockThreads, typename Input>
+ __global__ void __launch_bounds__(BlockThreads)
+-quantize_act_8bit_fast_kernel(const uint16_t* __restrict__ x, int slots, int slot_rows,
++quantize_act_8bit_fast_kernel(Input x, int slots, int slot_rows,
+                               int slot_stride, int cols, uint4* __restrict__ out_u4,
+                               float* __restrict__ scales) {
+     constexpr int k_warps = BlockThreads / 32;
+@@ -369,14 +370,28 @@
+         return;
+     }
+ 
+-    const uint64_t pol = l2::policy<l2::Evict::first>();
+     const int src_row = slot * slot_rows + local_r;
+-    const auto* xr = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(src_row) * cols);
+     float f0[8], f1[8];
+     float amax = 0.0f;
+     if (tid < cols16) {
+-        const uint4 v0 = ld_u4_l2_first(xr + 2 * tid, pol);
+-        const uint4 v1 = ld_u4_l2_first(xr + 2 * tid + 1, pol);
++        uint4 v0, v1;
++        if constexpr (std::is_same_v<Input, weights::Dense>) {
++            using Tile = WeightTile<weights::DenseFormat::q8_0>;
++            const int row = x.row_map ? __ldg(x.row_map + src_row) : src_row;
++            const auto st = Tile::load_block(x, row, tid / 2);
++            const int col = (tid & 1) * 16;
++            uint32_t lo[4], hi[4];
++            Tile::decode8(st, col, lo);
++            Tile::decode8(st, col + 8, hi);
++            v0 = make_uint4(lo[0], lo[1], lo[2], lo[3]);
++            v1 = make_uint4(hi[0], hi[1], hi[2], hi[3]);
++        } else {
++            const uint64_t pol = l2::policy<l2::Evict::first>();
++            const auto* xr = reinterpret_cast<const uint4*>(
++                x + static_cast<std::size_t>(src_row) * cols);
++            v0 = ld_u4_l2_first(xr + 2 * tid, pol);
++            v1 = ld_u4_l2_first(xr + 2 * tid + 1, pol);
++        }
+         unpack_bf16x8(v0, f0);
+         unpack_bf16x8(v1, f1);
+ #pragma unroll
+@@ -640,6 +655,23 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++void requantize_q8_int8(const weights::Dense& w, int stride, int8_t* out_i8,
++                        float* out_scales, Stream stream) {
++    SEPPIA_CHECK(w.format == weights::DenseFormat::q8_0 && w.rows > 0 && stride >= w.rows &&
++                     w.cols > 0 && w.cols <= 4096 && w.cols % 32 == 0,
++                 "dense::requantize_q8_int8: invalid layout");
++    SEPPIA_CHECK(w.data && out_i8 && out_scales, "dense::requantize_q8_int8: null pointer");
++    auto* out = reinterpret_cast<uint4*>(out_i8);
++    if (w.cols <= 2048) {
++        quantize_act_8bit_fast_kernel<false, 128><<<stride, 128, 0, stream>>>(
++            w, 1, w.rows, stride, w.cols, out, out_scales);
++    } else {
++        quantize_act_8bit_fast_kernel<false, 256><<<stride, 256, 0, stream>>>(
++            w, 1, w.rows, stride, w.cols, out, out_scales);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
+                        int8_t* out_i8, float* out_scales, Stream stream) {
+     SEPPIA_CHECK(slots >= 1 && slot_rows >= 0 && slot_stride >= slot_rows && cols > 0 &&
+--- a/src/models/qwen4/qwen4_forward.cpp
++++ b/src/models/qwen4/qwen4_forward.cpp
+@@ -263,7 +263,11 @@
+             x_i8_local = c.alloc<int8_t>(m_pad, w.cols);
+             x_scales_local = c.alloc<float>(m_pad, 1);
+         }
+-        {
++        if (w.format == weights::DenseFormat::q8_0 && w.cols <= 4096 && w.cols % 32 == 0) {
++            if (!c.is_measuring()) {
++                kernels::dense::requantize_q8_int8(w, n_pad, w_i8.data, w_scales.data, c.stream);
++            }
++        } else {
+             auto dq_sc = c.scope();
+             auto w_bf16 = c.alloc<__nv_bfloat16>(w.rows, w.cols);
+             if (!c.is_measuring()) {

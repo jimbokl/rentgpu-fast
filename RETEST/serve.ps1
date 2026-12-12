@@ -19,6 +19,7 @@ $native=Join-Path $cache 'build\seppia.exe'
 $model=Join-Path $cache 'rosetta-inkling2-mini-Q5_K_M.gguf'
 $alias='rosetta-inkling2-mini-q5-k-m'
 $qwenId='qwen4-35b-a3b-abliterated-q3-strata-1m'
+$autoQwenStart=-not $PSBoundParameters.ContainsKey('QwenStart')
 function Get-LocalHealth([int]$Port) {
     try { Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3 }
     catch { return $null }
@@ -74,6 +75,11 @@ function Stop-OwnRosetta {
 }
 function Start-LocalQwen {
     if (-not (Get-LocalHealth 8098)) {
+        if ($autoQwenStart) {
+            $optimized='/opt/retest-qwen/active/start.sh'
+            wsl -d $Distro -- test -f $optimized
+            if ($LASTEXITCODE -eq 0) { $QwenStart=$optimized }
+        }
         if ($QwenStart -notmatch '^/[A-Za-z0-9._/-]+$') {throw 'Invalid WSL launcher path'}
         $child=Start-Process -WindowStyle Hidden -WorkingDirectory $PSScriptRoot -FilePath 'wsl.exe' -ArgumentList @('-d',$Distro,'--','bash','retry-cuda.sh','qwen',$QwenStart) -PassThru -RedirectStandardError "$cache\qwen-start.err" -RedirectStandardOutput "$cache\qwen-start.log"
     }
