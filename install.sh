@@ -14,7 +14,8 @@ state="$HOME/.local/share/rentgpu-fast"
 install -d "$state/cloud" "$state/strata" "$HOME/.ssh"
 install -m 644 install-model.py "$state/install-model.py"
 chmod 700 "$HOME/.ssh"
-for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh range-download.py shard-sizes.txt runtime.sha256 runtime-context.sha256 runtime-compat.sh; do
+install -m 644 patches/SEPPIA-LICENSE patches/SEPPIA-THIRD-PARTY-NOTICES.txt "$state/cloud/"
+for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh range-download.py shard-sizes.txt runtime.sha256 runtime-context.sha256 runtime-sm86.sha256 runtime-compat.sh; do
     install -m 644 "cloud/$file" "$state/cloud/$file"
 done
 for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh profile.json; do

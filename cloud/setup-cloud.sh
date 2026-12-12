@@ -5,7 +5,7 @@ drafting=${1:-dflash2}
 case "$drafting" in dflash2|off) ;; *) exit 2 ;; esac
 case "${2:-legacy}" in
     legacy) runtime_release=v0.1.0; runtime_manifest=runtime.sha256 ;;
-    context) runtime_release=seppia-context-cuda128-v1; runtime_manifest=runtime-context.sha256 ;;
+    context) runtime_release=seppia-astra-s4-cuda128-v1; runtime_manifest=runtime-context.sha256 ;;
     *) exit 2 ;;
 esac
 mkdir -p model/UD-Q3_K_XL logs bin
@@ -30,8 +30,8 @@ fetch() {
 }
 
 runtime() {
-    local archive=seppia-sm89-linux-x86_64.gz
-    if [[ ! -s "$archive" ]]; then
+    local archive="seppia-sm${arch/./}-linux-x86_64.gz"
+    if [[ ! -s "$archive" ]] || ! sha256sum --status -c "$runtime_manifest"; then
         printf 'Загружаем готовую сборку Seppia\n'
         curl -fsSL --retry 4 --retry-delay 2 --connect-timeout 12 --speed-limit 32768 --speed-time 45 --max-time 300 \
             "https://github.com/jimbokl/rentgpu-fast/releases/download/$runtime_release/$archive" -o "$archive.part"
@@ -41,7 +41,7 @@ runtime() {
     export LD_LIBRARY_PATH="/usr/local/cuda-12.8/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
     local binary=bin/seppia
     local deps=(ldd)
-    if [[ "$runtime_manifest" == runtime-context.sha256 ]]; then
+    if [[ "$runtime_manifest" != runtime.sha256 ]]; then
         source ./runtime-compat.sh
         use_container_cuda
         if runtime_compat_required; then
@@ -71,7 +71,12 @@ runtime() {
 }
 
 arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
-[[ "$arch" == "8.9" ]] || { printf 'Нужна одна карта SM 8.9, получено %s\n' "$arch" >&2; exit 1; }
+if [[ "$arch" == 8.6 && "$runtime_manifest" == runtime-context.sha256 ]]; then
+    runtime_manifest=runtime-sm86.sha256
+elif [[ "$arch" != 8.9 ]]; then
+    printf 'Нужна одна карта SM 8.9 или SM 8.6 для Astra S4, получено %s\n' "$arch" >&2
+    exit 1
+fi
 runtime & runtime_pid=$!
 trap 'kill "$runtime_pid" 2>/dev/null || true' EXIT
 read -r shard1 shard2 < shard-sizes.txt

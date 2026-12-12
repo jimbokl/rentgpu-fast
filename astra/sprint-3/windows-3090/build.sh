@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Build inside the Linux filesystem. Never use the prebuilt SM89 cloud image.
+# Local builds default to SM86. Cloud packaging also builds SM89 from the same sources.
 set -Eeuo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 cache=${ASTRA_HOME:-"$HOME/.cache/astra-3090"}
 cuda=${CUDA_HOME:-/usr/local/cuda-12.8}
+arch=${ASTRA_CUDA_ARCH:-86}
+case "$arch" in 86|89) ;; *) exit 2 ;; esac
 ref=a24f3951b48bfc418233e78616c1cb8b9385c7e1
 archive_hash=1c222ebe26815e1c6a790d399182f8d11da4785522e7a7306cef4b86d1805630
 mkdir -p "$cache"
@@ -31,16 +33,17 @@ if [[ ! -d "$src" ]]; then
 fi
 if [[ ${1:-} == source ]]; then echo "$src"; exit 0; fi
 "$cuda/bin/nvcc" --version | grep 'release 12.8,'
-build="$src-build-sm86"
+build="$src-build-sm$arch"
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CUDA_COMPILER="$cuda/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES=86 \
+    -DCMAKE_CUDA_COMPILER="$cuda/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES="$arch" \
     -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
     -DSEPPIA_ENABLE_CUDA=ON -DSEPPIA_BUILD_CLI=ON -DSEPPIA_BUILD_TESTS=ON
 cmake --build "$build" --parallel "${JOBS:-2}" --target seppia \
     test_text_grammar test_tool_loop test_text_stream test_serve_stats_http
 ctest --test-dir "$build" -R '^(text_grammar|tool_loop|text_stream|serve_stats_http)$' \
     --no-tests=error --output-on-failure
-install -m 755 "$build/seppia" "$cache/seppia-sm86.tmp"
-mv "$cache/seppia-sm86.tmp" "$cache/seppia-sm86"
-sha256sum seppia-sm86 > seppia-sm86.sha256
-./seppia-sm86 --version
+name=seppia-sm$arch
+install -m 755 "$build/seppia" "$cache/$name.tmp"
+mv "$cache/$name.tmp" "$cache/$name"
+sha256sum "$name" > "$name.sha256"
+"./$name" --version

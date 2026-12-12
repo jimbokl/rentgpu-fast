@@ -342,7 +342,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
     </div>}
-    {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Для этой карты доступна Strata.</p>}
+    {status?.phase === "off" && !gpuFits && <p className="mt-2 text-sm text-muted-foreground">Для Seppia выберите RTX 4090. Профиль DFlash2 также поддерживает RTX 3090. Для этой карты доступна Strata.</p>}
     {status?.phase === "off" && !contextFits && <p className="mt-2 text-sm text-muted-foreground">Для окна больше 200K выберите Strata или Seppia · DFlash2.</p>}
     {status?.phase === "off" && plan && (
       <details className="mt-4 rounded-md border border-border p-3 text-sm">
@@ -411,6 +411,12 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <summary className="cursor-pointer font-medium">Настройки модели</summary>
       <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("generation"); }}>
         <div className="grid grid-cols-2 gap-3">
+          {fixedProfile && <label className="col-span-2">
+            <input type="checkbox" checked={options.adaptive !== false} disabled={Boolean(busy)}
+              onChange={event => setDraft({ ...options, adaptive: event.target.checked })} />
+            {" "}Astra S4 · точечные правки и адаптивное мышление
+            <span className="block text-muted-foreground">До 3 072 токенов на рассуждение, при конкурирующих запросах до 1 024. Для сложной задачи напишите xhigh.</span>
+          </label>}
           <label>Размышление и ответ, токенов
             <input className={control} type="number" min="128" max={Math.min(maxGenerationOutput, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
           </label>

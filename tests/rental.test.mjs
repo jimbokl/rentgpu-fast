@@ -65,7 +65,7 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
       state.requests.push([init?.method ?? "GET", url.pathname]);
       assert.equal(init?.headers.Authorization, url.pathname === "/api/v0/bundles/" ? undefined : "Bearer vast-mock-key-1234567");
       const current = { id: 33, label: state.vastForeignLabel ? "different-label" : state.vastLabel,
-        actual_status: "running", gpu_name: "RTX 4090", num_gpus: 1, start_date: state.now / 1000,
+        actual_status: "running", gpu_name: state.vastGpu ?? "RTX 4090", num_gpus: 1, start_date: state.now / 1000,
         ssh_host: "ssh5.vast.ai", ssh_port: 33001, inet_down: 1500, dph_total: 0.45 };
       switch (url.pathname) {
         case "/api/v0/users/current/": return Response.json({ balance: 0, credit: 8.25 });
@@ -90,9 +90,9 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
           if (state.vastCatalogError) return Response.json({}, { status: 503 });
           const query = JSON.parse(init.body);
           assert.equal(query.allocated_storage, 80);
-          assert.equal(query.gpu_name.eq, "RTX 4090");
+          assert.equal(query.gpu_name.eq, state.vastGpu ?? "RTX 4090");
           assert.equal(query.inet_down.gte, state.vastMinMbps);
-          return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: "RTX 4090", num_gpus: 1, gpu_ram: 24564,
+          return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: state.vastGpu ?? "RTX 4090", num_gpus: 1, gpu_ram: 24564,
             verification: "verified", rentable: true, rented: false, cpu_arch: "amd64", reliability2: 0.99,
             disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
             search: { totalHour: 0.45, diskHour: 0.03 } })) });
@@ -662,12 +662,13 @@ test("saves a 64K output limit for ready Seppia without restarting inference", a
   assert.deepEqual(rejection.generation, status.generation);
 });
 
-test("keeps the Seppia profile separate and waits for active DFlash2 at 200K", async t => {
+test("keeps the Seppia profile separate and respects an explicit 200K selection", async t => {
   const { actions, tick, memory } = await fixture(t);
   const previous = { ...options, context: 1048576 };
   await actions.generation(previous);
   const expected = { ...previous, context: 204800, dflash: true };
-  const selected = await actions.set_engine("seppia-dflash2");
+  assert.equal((await actions.set_engine("seppia-dflash2")).generation.context, 409600);
+  const selected = await actions.set_context(204800);
   assert.equal(selected.selectedEngine, "seppia-dflash2");
   assert.deepEqual(selected.generation, expected);
   assert.deepEqual(memory.get("generation-options"), previous);
@@ -731,6 +732,33 @@ for (const context of [409600, 1048576]) {
     assert.equal(actions.status().ready, true);
   });
 }
+
+for (const provider of ["teraferma", "vast"]) test(`Astra selects a 3090 and stages the SM86 manifest on ${provider}`, async t => {
+  const { actions, tick, memory } = await fixture(t);
+  if (provider === "vast") {
+    state.vastGpu = "RTX 3090";
+    await actions.set_provider(provider);
+    await actions.configure_vast("vast-mock-key-1234567");
+  }
+  state.gpuModel = "rtx-3090";
+  state.offers = [{ ...offer, gpu: state.gpuModel }];
+  state.setupStage = "missing";
+  await actions.set_engine("seppia-dflash2");
+  await actions.set_gpu(state.gpuModel);
+  await actions.start(null);
+  await tick();
+  assert.equal(memory.get("managed-rental").gpuModel, "rtx-3090");
+  assert.ok(state.commands.some(call => call[0] === "/usr/bin/scp" && call.some(arg => arg.endsWith("/runtime-sm86.sha256"))));
+  state.setupStage = "ready";
+  state.healthContext = 409600;
+  state.drafter = "dflash2";
+  await tick(21000);
+  await tick();
+  assert.equal(actions.status().ready, true);
+  await actions.generation({ ...actions.status().generation, adaptive: false, maxOutput: 98304 });
+  assert.equal(memory.get("generation-options").adaptive, false);
+  assert.equal(state.generation.maxOutput, 98304);
+});
 
 test("quotes and starts the chosen GPU, then stops a mismatched instance before setup", async t => {
   const { actions, tick, memory } = await fixture(t);

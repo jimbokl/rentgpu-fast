@@ -22,8 +22,8 @@ parser.add_argument("--profile", choices=("seppia-dflash2",))
 args = parser.parse_args()
 if (args.context is None) != (args.max_tokens is None):
     parser.error("--context and --max-tokens must be set together")
-if args.max_tokens is not None and not 128 <= args.max_tokens <= 65536:
-    parser.error("max tokens must be in [128, 65536]")
+if args.max_tokens is not None and not 128 <= args.max_tokens <= 98304:
+    parser.error("max tokens must be in [128, 98304]")
 if args.max_tokens is not None and args.max_tokens >= args.context:
     parser.error("max tokens must be smaller than context")
 seppia_windows = {204800: "200K", 409600: "400K", 1048576: "1M"}

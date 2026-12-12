@@ -71,6 +71,24 @@ test("Seppia prepares shared weights with no draft and fetches the pinned draft 
   assert.match(onLog, /RadixArk.+\/resolve\/[a-f0-9]{40}\/model\.safetensors/);
 });
 
+test("Astra upgrades old ready markers and dispatches SM86 without accepting multiple GPUs", async t => {
+  const { root, env, prepare, stub } = await setupSandbox(t, "cloud");
+  await writeFile(join(root, "runtime-compat.sh"), await readFile(shell("cloud/runtime-compat.sh")));
+  await writeFile(join(root, ".ready"), "dflash2\n");
+  await writeFile(join(root, "shard-sizes.txt"), "10 20\n");
+  await stub("nvidia-smi", "echo 8.6");
+  await stub("python3", 'touch "$3"');
+  await stub("gzip", `printf '%s\\n' '#!/bin/sh' 'exit 0'`);
+  await stub("ldd", "exit 0");
+  await stub("getconf", 'echo "glibc 2.39"');
+  execFileSync("bash", [prepare, "dflash2", "context"], { env });
+  assert.equal(await readFile(join(root, ".ready"), "utf8"), "astra-s4\n");
+  assert.match(await readFile(join(root, "downloads.log"), "utf8"), /seppia-sm86-linux-x86_64\.gz/);
+  await stub("nvidia-smi", "printf '8.6\\n8.9\\n'");
+  await rm(join(root, ".ready"));
+  assert.throws(() => execFileSync("bash", [prepare, "dflash2", "context"], { env, stdio: "pipe" }));
+});
+
 test("the fixed Seppia profile verifies its runtime and isolates newer libraries on Ubuntu 22.04", async t => {
   const { root, env, prepare, stub } = await setupSandbox(t, "cloud");
   await writeFile(join(root, "runtime-compat.sh"), await readFile(shell("cloud/runtime-compat.sh")));
@@ -88,7 +106,7 @@ printf '%s\\n' '#!/bin/sh' 'exit 0' > "$lib/ld-linux-x86-64.so.2"
 chmod 755 "$lib/ld-linux-x86-64.so.2"`);
   execFileSync("bash", [prepare, "dflash2", "context"], { env });
   const downloads = await readFile(join(root, "downloads.log"), "utf8");
-  assert.match(downloads, /seppia-context-cuda128-v1\/seppia-sm89-linux-x86_64\.gz/);
+  assert.match(downloads, /seppia-astra-s4-cuda128-v1\/seppia-sm89-linux-x86_64\.gz/);
   assert.equal((downloads.match(/archive\.ubuntu\.com/g) ?? []).length, 3);
   assert.equal(await readFile(join(root, "manifests.log"), "utf8"), "runtime-context.sha256\n");
   assert.match(await readFile(join(root, "bin", "seppia"), "utf8"), /noble-runtime[\s\S]*seppia\.elf/);
@@ -207,7 +225,14 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
   await stub("flock", "exit 0");
   await writeFile(join(root, "bin", "seppia"), '#!/bin/sh\nprintf "%s\\n" "$@" > "args.$8"\n', { mode: 0o755 });
   const path = await script("cloud/start-cloud.sh");
+  await writeFile(join(root, ".ready"), "astra-s4\n");
+  // Control memory availability even on macOS and small CI runners.
+  const launcher = await readFile(path, "utf8");
+  await writeFile(path, launcher.replace("cache_headroom() {", "cache_headroom() { return 0;"));
+  await stub("stat", "echo tmpfs");
+  await stub("mktemp", 'echo "$PWD/cache"');
   for (const context of [409600, 1048576]) {
+    await stub("df", `printf 'header\\ntmpfs 0 0 ${context === 409600 ? 8000000 : 65536} 0 /dev/shm\\n'`);
     execFileSync("bash", [path, "8098", String(context), "dflash2"], { env });
     let captured = "";
     for (let i = 0; i < 150 && !captured.includes("--max-queue"); i++) {
@@ -217,6 +242,13 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
     assert.match(captured, new RegExp(`--ctx\\n${context}\\n`));
     assert.match(captured, /--drafter\ndflash2\n/);
     assert.match(captured, /--quant\nkv=seal2,draft=int8\n/);
+    if (context === 409600) {
+      assert.match(captured, /--no-kv-grow/);
+      assert.match(captured, /--kv-disk-budget\n4gb/);
+    } else {
+      assert.doesNotMatch(captured, /--no-kv-grow/);
+      assert.match(captured, /--kv-disk\noff/);
+    }
   }
 });
 

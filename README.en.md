@@ -1,6 +1,6 @@
 # RentGPU Fast
 
-Run Qwen4 35B with a 204,800-token context on a rented RTX 4090, from BB on a Mac. The plugin selects Teraferma or Vast.ai instances, prepares the model, opens a local OpenAI-compatible endpoint over SSH, and stops the rental after ten idle minutes. Chats stay in BB.
+Run Qwen4 35B on a rented GPU from BB on a Mac. The plugin selects Teraferma or Vast.ai instances, prepares the model, opens a local OpenAI-compatible endpoint over SSH, and stops the rental after ten idle minutes. Chats stay in BB.
 
 [ASTRA](astra/README.md) is an optional Pi extension for Seppia with agent instructions, recovery tests and Russian-language replay cases.
 
@@ -16,7 +16,7 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your rental account.
 2. Open **RentGPU Fast** in BB, select **Провайдер аренды**, and save the provider's API key.
-3. Use **Профиль запуска** to choose an engine. The **Seppia · DFlash2 · 200K** profile uses RTX 4090 and enables the draft model with a fixed 204,800-token window. In Pi, select **Qwen4 35B · Seppia DFlash2 · 200K**. Strata offers RTX 3090, 4090 and 5090, plus an experimental 1M option with KV streaming. Click **Проверить цену** to check the balance, local setup, and current price before renting.
+3. Use **Профиль запуска** to choose an engine. **Seppia · DFlash2** supports RTX 3090 and 4090 with 200K, 400K (new default) and 1M windows. Choose the matching Seppia model in Pi. Astra S4 limits reasoning to 3,072 tokens by default and 1,024 during contention. Use **Настройки модели** to disable adaptive requests. Seppia generates sequentially and can park prefixes in up to 4 GiB of private shared memory on eligible hosts. Strata supports RTX 3090, 4090 and 5090. Click **Проверить цену** before renting.
 4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 

@@ -3,6 +3,7 @@ import { pipeline } from "node:stream";
 import { applyGeneration, defaultAgentLimit, defaultGeneration, seppiaDflashProfile, type AgentLimit, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
 import { recoverToolLoop } from "./tool-loop.ts";
+import { adaptChat } from "./adaptive.ts";
 
 export const modelPort = 18098;
 export const tunnelPort = 18198;
@@ -130,7 +131,9 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       body = Buffer.concat(chunks, bytes);
       try {
         const request = applyGeneration(JSON.parse(body.toString()), options);
-        body = Buffer.from(JSON.stringify(activeProfile === "strata" ? request : recoverToolLoop(request)));
+        const adapted = activeProfile === seppiaDflashProfile && options.adaptive !== false
+          ? adaptChat(request, admitted > 1 || queue.size > 0) : request;
+        body = Buffer.from(JSON.stringify(activeProfile === "strata" ? adapted : recoverToolLoop(adapted)));
       }
       catch { /* Let the model server handle a malformed payload. */ }
       delete headers["transfer-encoding"];

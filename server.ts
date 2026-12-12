@@ -27,7 +27,7 @@ const seppiaFiles = ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "ra
 const engineFiles = {
   strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json", "shared-weights.sh"] },
   seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: [...seppiaFiles, "runtime.sha256"] },
-  [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256", "runtime-compat.sh"] },
+  [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256", "runtime-sm86.sha256", "runtime-compat.sh", "SEPPIA-LICENSE", "SEPPIA-THIRD-PARTY-NOTICES.txt"] },
 } as const;
 const socket = `${homedir()}/.ssh/tera-qwen-agent.sock`;
 const oldSocket = `${homedir()}/.ssh/tera-qwen-control.sock`;
@@ -59,7 +59,7 @@ function inspectSetup(remoteDir: string, drafting: Drafting, engine: EngineProfi
 cd ${remoteDir}
 if test -f serve.failed; then printf serve-failed
 elif test -f setup.failed; then printf failed
-elif test -f .ready${drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
+elif test -f .ready${engine === seppiaDflashProfile ? " && grep -qx astra-s4 .ready" : drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
 elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     printf 'preparing '
     find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '${sparse ? "%b" : "%s"}\\n' 2>/dev/null | awk '{sum += $1 * ${sparse ? 512 : 1}} END {printf "%.0f", sum}'
@@ -275,7 +275,7 @@ export default async function plugin(bb: BbPluginApi) {
   const managed = rentalSchema.safeParse(await bb.storage.kv.get("managed-rental"));
   let rental: Rental | null = managed.success ? managed.data : null;
   let generation = generationSchema.safeParse(await bb.storage.kv.get(optionsKey)).data ?? defaultGeneration;
-  let seppiaContext = seppiaContextSchema.safeParse(await bb.storage.kv.get(seppiaContextKey)).data ?? 204800;
+  let seppiaContext = seppiaContextSchema.safeParse(await bb.storage.kv.get(seppiaContextKey)).data ?? 409600;
   let selectedEngine = engineSchema.safeParse(await bb.storage.kv.get(engineKey)).data ?? "strata";
   const generationFor = (engine: EngineProfile, options: Generation) => profileGeneration(engine, options, seppiaContext);
   const selectedGeneration = () => generationFor(selectedEngine, generation);
@@ -853,7 +853,7 @@ export default async function plugin(bb: BbPluginApi) {
     const engine = engineFor(options);
     model = generationFor(engine, model);
     if (!supportsContext(engine, model.context)) throw new Error("Для окна больше 200K выберите Strata или Seppia · DFlash2.");
-    if (!supportsGpu(engine, gpu)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
+    if (!supportsGpu(engine, gpu)) throw new Error("Seppia работает на RTX 4090, профиль DFlash2 также на RTX 3090. Для остальных карт выберите Strata.");
     const hardware = gpuProfiles[gpu];
     const config = engineFiles[engine];
     const benchmark = options?.benchmark;
@@ -962,7 +962,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (value.context !== current.context || value.dflash !== current.dflash || value.temperature !== current.temperature) {
         throw new Error("Во время аренды можно изменить только лимит генерации. Остальные параметры доступны между арендами.");
       }
-      const next = withContext({ ...generation, maxOutput: value.maxOutput }, generation.context);
+      const next = withContext({ ...generation, maxOutput: value.maxOutput, adaptive: value.adaptive }, generation.context);
       await syncPi(value, rental.engine ?? selectedEngine);
       await store({ ...rental, generation: value });
       proxy.setGeneration(value);
@@ -1094,7 +1094,7 @@ export default async function plugin(bb: BbPluginApi) {
       const created = Date.parse(current.created_at ?? "");
       const gpu = gpuModelSchema.safeParse(current.gpu);
       if (!gpu.success || !matching(current) || !Number.isFinite(created) || Date.now() - created > 900_000) throw new Error("Подключить можно недавно созданную аренду поддерживаемой GPU с PyTorch.");
-      if (!supportsGpu(engine, gpu.data)) throw new Error("Сборка Seppia рассчитана на RTX 4090. Для выбранной карты используйте Strata.");
+      if (!supportsGpu(engine, gpu.data)) throw new Error("Seppia работает на RTX 4090, профиль DFlash2 также на RTX 3090. Для остальных карт выберите Strata.");
       const config = engineFiles[engine];
       await Promise.all([access(key), ...config.files.map(file => access(`${config.local}/${file}`))]);
       await syncPi(model, engine);

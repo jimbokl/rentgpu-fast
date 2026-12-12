@@ -9,9 +9,14 @@ mkdir -p logs
 exec 9>setup.lock
 flock -n 9 || exit 0
 rm -f -- setup.failed
-if [[ -f .ready ]] && { [[ "$drafting" == off ]] || ! grep -qx off .ready; }; then exit 0; fi
+marker=$drafting
+if [[ "$runtime_profile" == context ]]; then
+    [[ "$drafting" == dflash2 ]] || exit 2
+    marker=astra-s4
+fi
+if [[ -f .ready ]] && grep -qx "$marker" .ready; then exit 0; fi
 if timeout 25m bash ./setup-cloud.sh "$drafting" "$runtime_profile"; then
-    printf '%s\n' "$drafting" > .ready.part
+    printf '%s\n' "$marker" > .ready.part
     mv -f -- .ready.part .ready
 else
     printf 'Подготовка прервана. Подробности в logs/setup.log.\n' > setup.failed

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The public proxy version caps requests at 65536. Patch only a temporary copy.
+# Replay against the original Sprint 3 proxy, independent of newer defaults.
 set -Eeuo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -9,7 +9,7 @@ out=${1:?pass the run directory or --check}
 node -e 'if (+process.versions.node.split(".")[0] < 24) process.exit(1)'
 proxy=$(mktemp -d)
 trap 'rm -rf -- "$proxy"' EXIT
-cp "$root"/{generation,model-proxy,inference,tool-loop}.ts "$proxy/"
+git -C "$root" archive 15a6e98616962d67771650827d028598e357d5a5 generation.ts model-proxy.ts inference.ts tool-loop.ts | tar -x -C "$proxy"
 (
     cd "$proxy"
     git apply --no-index "$here/proxy-budget.patch"
