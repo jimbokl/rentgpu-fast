@@ -1,0 +1,4 @@
+{"info": "server", "sha256": "3c0b05d7a756dce279ec4be2eb4ca8790e4ed60e31411c3f55bccd85054056a3", "context": 409600, "kv": "seal2", "drafter": "dflash2", "prefill": 8192, "plain": false, "profiles": ["auto64", "xhigh"], "iteration": 3}
+{"case": "warmup", "profile": "off", "iteration": 3, "observed": false, "ok": true, "reason": null, "finish": "stop", "text": true, "calls": 0, "prompt": 392, "cached": 392, "output": 8, "thinking": 0, "ttft": 0.0977, "seconds": 0.1056}
+{"case": "history", "profile": "auto64", "iteration": 3, "observed": false, "ok": true, "reason": null, "finish": "stop", "text": true, "calls": 0, "prompt": 319405, "cached": 319405, "output": 39, "thinking": 29, "ttft": 0.1043, "seconds": 0.1958}
+{"case": "history", "profile": "xhigh", "iteration": 3, "observed": false, "ok": true, "reason": null, "finish": "stop", "text": true, "calls": 0, "prompt": 319406, "cached": 319406, "output": 39, "thinking": 29, "ttft": 0.1869, "seconds": 0.2757}

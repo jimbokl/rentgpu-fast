@@ -1,0 +1,3 @@
+{"profile":"auto64","case":"read","ok":true,"fileOK":true,"steps":["read","read"],"finish":"stop","output":155,"thinking":101,"seconds":2.071}
+{"profile":"auto64","case":"edit","ok":true,"fileOK":true,"steps":["read","edit","read"],"finish":"stop","output":262,"thinking":145,"seconds":2.804}
+{"profile":"auto64","case":"reason","ok":true,"fileOK":true,"steps":[],"finish":"stop","output":507,"thinking":503,"seconds":1.785}

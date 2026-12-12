@@ -1,0 +1,3 @@
+{"profile":"cap4096","case":"read","ok":true,"fileOK":true,"steps":["read","read"],"finish":"stop","output":176,"thinking":122,"seconds":1.803}
+{"profile":"cap4096","case":"edit","ok":false,"fileOK":true,"steps":["read","read","read","edit","read"],"finish":"stop","output":546,"thinking":292,"seconds":4.176}
+{"profile":"cap4096","case":"reason","ok":true,"fileOK":true,"steps":[],"finish":"stop","output":328,"thinking":324,"seconds":1.252}

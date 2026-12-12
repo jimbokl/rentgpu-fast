@@ -1,0 +1,7 @@
+{
+  "context": 409600,
+  "maxOutput": 98304,
+  "temperature": null,
+  "dflash": true,
+  "reasoningBudget": 65536
+}

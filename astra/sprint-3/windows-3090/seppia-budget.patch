@@ -1,0 +1,375 @@
+diff --git a/src/serve/anthropic.cpp b/src/serve/anthropic.cpp
+index 4a6d797..5620464 100644
+--- a/src/serve/anthropic.cpp
++++ b/src/serve/anthropic.cpp
+@@ -214,7 +214,7 @@ class AnthropicSseWriter final : public SseWriter {
+     }
+ 
+     void finish(const std::optional<std::string>& finish_reason,
+-                const std::optional<std::string>& stop_sequence, int output_tokens, int) override {
++                const std::optional<std::string>& stop_sequence, int output_tokens, int, int) override {
+         if (!emitted_any_block_) {
+             ++block_index_;
+             block_ = Block::text;
+diff --git a/src/serve/chat.cpp b/src/serve/chat.cpp
+index 3ec1105..d531718 100644
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -332,7 +332,7 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
+             return;
+         }
+         parsed.sampling.constraint =
+-            grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
++            grammar_.create_constraint(parsed.response_format, parsed.prefill_ids, parsed.thinking_budget_tokens);
+     } catch (const BadRequest& e) {
+         send_protocol_error(res, protocol, e.status, e.what(), e.param);
+         return;
+@@ -432,7 +432,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res,
+                         writer->fail(*ex.failure, ex.parser.num_tokens());
+                     } else {
+                         writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
+-                                       ex.parser.num_tokens(), ex.job->reused_tokens());
++                                       ex.parser.num_tokens(), ex.job->reused_tokens(), ex.parser.reasoning_tokens());
+                     }
+                 } catch (const ClientDisconnected&) {
+                     return false;
+diff --git a/src/serve/openai.cpp b/src/serve/openai.cpp
+index e2b6791..c7dbefc 100644
+--- a/src/serve/openai.cpp
++++ b/src/serve/openai.cpp
+@@ -235,13 +235,14 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
+     ids = std::move(expanded);
+ }
+ 
+-Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens) {
++Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens, int reasoning_tokens) {
+     const int clamped_cached = std::clamp(cached_tokens, 0, std::max(0, prompt_tokens));
+     return Json{
+         {"prompt_tokens", prompt_tokens},
+         {"completion_tokens", completion_tokens},
+         {"total_tokens", prompt_tokens + completion_tokens},
+         {"prompt_tokens_details", Json{{"cached_tokens", clamped_cached}}},
++        {"completion_tokens_details", Json{{"reasoning_tokens", reasoning_tokens}}},
+     };
+ }
+ 
+@@ -428,6 +429,12 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
+ 
+     req.response_format = parse_response_format(body, options.structured_outputs);
+     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
++    if (const auto budget = parse_int_field(body, "thinking_budget_tokens", Bound{1, "1"})) {
++        const int reserve = std::min(1024, req.max_new_tokens / 2);
++        if (req.max_new_tokens > 1) {
++            req.thinking_budget_tokens = std::min(clamp_int(*budget), req.max_new_tokens - reserve);
++        }
++    }
+     if (tools_ref.is_array()) req.tools = tools_ref;
+     req.prompt_ids = std::move(rendered.ids);
+     req.prefill_ids = std::move(rendered.prefill_ids);
+@@ -485,14 +492,14 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
+ }
+ 
+ Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
+-                      int prompt_tokens, int completion_tokens, int cached_tokens) {
++                      int prompt_tokens, int completion_tokens, int cached_tokens, int reasoning_tokens) {
+     return Json{{"id", id},
+                 {"object", "chat.completion.chunk"},
+                 {"created", created},
+                 {"model", model_id},
+                 {"system_fingerprint", nullptr},
+                 {"choices", Json::array()},
+-                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
++                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)}};
+ }
+ 
+ Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
+@@ -522,7 +529,7 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
+                                    {"logprobs", nullptr},
+                                    {"finish_reason",
+                                     result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
+-                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
++                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
+ }
+ 
+ template <class T>
+diff --git a/src/serve/openai.h b/src/serve/openai.h
+index 99fd65d..fc93471 100644
+--- a/src/serve/openai.h
++++ b/src/serve/openai.h
+@@ -40,6 +40,7 @@ struct ChatRequest {
+     std::vector<int32_t> prefill_ids;
+     std::vector<PromptImage> images;
+     int max_new_tokens = 0;
++    int thinking_budget_tokens = 0;
+     Sampling sampling{};
+     std::vector<std::string> stop;
+     Json tools;
+@@ -64,7 +65,7 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
+                 const std::optional<std::string>& finish_reason, bool include_usage,
+                 std::optional<int> completion_tokens = std::nullopt);
+ Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
+-                      int prompt_tokens, int completion_tokens, int cached_tokens = 0);
++                      int prompt_tokens, int completion_tokens, int cached_tokens = 0, int reasoning_tokens = 0);
+ Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
+                      const text::Completion& result, int prompt_tokens, int completion_tokens,
+                      int cached_tokens = 0);
+diff --git a/src/serve/protocol.cpp b/src/serve/protocol.cpp
+index bea0ccd..e994ed8 100644
+--- a/src/serve/protocol.cpp
++++ b/src/serve/protocol.cpp
+@@ -30,12 +30,12 @@ class OpenAiSseWriter final : public SseWriter {
+     }
+ 
+     void finish(const std::optional<std::string>& finish_reason,
+-                const std::optional<std::string>&, int output_tokens, int cached_tokens) override {
++                const std::optional<std::string>&, int output_tokens, int cached_tokens, int reasoning_tokens) override {
+         sink_.write(sse_frame(dump(chunk_json(job_id_, created_, model_id_, Json::object(),
+                                               finish_reason, include_usage_, output_tokens))));
+         if (include_usage_) {
+             sink_.write(sse_frame(dump(usage_chunk_json(
+-                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens))));
++                job_id_, created_, model_id_, input_tokens_, output_tokens, cached_tokens, reasoning_tokens))));
+         }
+         sink_.write(sse_frame("[DONE]"));
+     }
+diff --git a/src/serve/protocol.h b/src/serve/protocol.h
+index 618eed1..868db43 100644
+--- a/src/serve/protocol.h
++++ b/src/serve/protocol.h
+@@ -28,7 +28,7 @@ class SseWriter {
+     virtual void write_delta(const text::Delta& delta, int output_tokens) = 0;
+     virtual void finish(const std::optional<std::string>& finish_reason,
+                         const std::optional<std::string>& stop_sequence, int output_tokens,
+-                        int cached_tokens = 0) = 0;
++                        int cached_tokens = 0, int reasoning_tokens = 0) = 0;
+     virtual void fail(std::string_view message, int output_tokens) = 0;
+ };
+ 
+diff --git a/src/serve/responses.cpp b/src/serve/responses.cpp
+index 9c22012..c4f4eda 100644
+--- a/src/serve/responses.cpp
++++ b/src/serve/responses.cpp
+@@ -151,7 +151,7 @@ class ResponsesSseWriter final : public SseWriter {
+     }
+ 
+     void finish(const std::optional<std::string>& finish_reason,
+-                const std::optional<std::string>&, int output_tokens, int) override {
++                const std::optional<std::string>&, int output_tokens, int, int) override {
+         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
+         if (item_ == Item::none && completed_output_.empty()) {
+             ++output_index_;
+diff --git a/src/text/chat.cpp b/src/text/chat.cpp
+index d973b80..22457a4 100644
+--- a/src/text/chat.cpp
++++ b/src/text/chat.cpp
+@@ -700,6 +700,7 @@ StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOpti
+     std::vector<Delta> discard;
+     for (const int32_t t : prefill_ids) p.feed(t, discard);
+     p.num_tokens_ = 0;
++    p.reasoning_tokens_ = 0;
+     return p;
+ }
+ 
+@@ -743,7 +744,9 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, Stream
+     hold_len_ = longest - 1;
+ }
+ 
+-Completion StreamParser::result() const { return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_}; }
++Completion StreamParser::result() const {
++    return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_, reasoning_tokens_};
++}
+ 
+ std::string StreamParser::decode_ids(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
+ 
+@@ -756,6 +759,9 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
+         saw_stop_token_ = true;
+         return;
+     }
++    if (fmt.is_chatml && state_ == State::body && kind_ == Kind::thinking && tok != fmt.think_end) {
++        ++reasoning_tokens_;
++    }
+     if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+         if (fmt.is_chatml && state_ == State::body) {
+             const bool stay_literal = (kind_ == Kind::thinking && tok != fmt.think_end) ||
+diff --git a/src/text/chat.h b/src/text/chat.h
+index daf87d8..759b55a 100644
+--- a/src/text/chat.h
++++ b/src/text/chat.h
+@@ -92,6 +92,7 @@ struct Completion {
+     std::vector<ToolCall> tool_calls;
+     std::optional<std::string> finish_reason;
+     std::optional<std::string> stop_sequence;
++    int reasoning_tokens = 0;
+ };
+ 
+ std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
+@@ -111,6 +112,7 @@ class StreamParser {
+     bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+     Completion result() const;
+     int num_tokens() const noexcept { return num_tokens_; }
++    int reasoning_tokens() const noexcept { return reasoning_tokens_; }
+     const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
+     const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_; }
+     std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
+@@ -203,6 +205,7 @@ class StreamParser {
+     std::vector<ToolCall> tool_calls_;
+     int tool_call_count_ = 0;
+     int num_tokens_ = 0;
++    int reasoning_tokens_ = 0;
+     bool saw_stop_token_ = false;
+     bool stopped_by_string_ = false;
+     std::optional<std::string> finish_reason_;
+diff --git a/src/text/grammar.cpp b/src/text/grammar.cpp
+index cb1bfcd..9314958 100644
+--- a/src/text/grammar.cpp
++++ b/src/text/grammar.cpp
+@@ -156,16 +156,23 @@ class GrammarConstraint final : public TokenConstraint {
+ 
+ class ThinkGuard final : public TokenConstraint {
+   public:
+-    ThinkGuard(int vocab_size, std::vector<int32_t> stop_ids, std::vector<int32_t> exit_ids)
+-        : vocab_size_(vocab_size), stop_ids_(std::move(stop_ids)), exit_ids_(std::move(exit_ids)) {}
++    ThinkGuard(int vocab_size, const ChatFormat::GrammarSpec& spec, int budget,
++               std::shared_ptr<TokenConstraint> inner = nullptr)
++        : vocab_size_(vocab_size), stop_ids_(spec.hard_stop_ids), exit_ids_(spec.think_exit_ids),
++          close_id_(spec.trigger_token.value_or(-1)), budget_(budget), inner_(std::move(inner)) {}
+ 
+-    bool is_active() const noexcept override { return thinking_; }
++    bool is_active() const noexcept override { return thinking_ || (inner_ && inner_->is_active()); }
+ 
+     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+         const int vocab_words = (vocab_size_ + 31) / 32;
+         SEPPIA_CHECK(dst_words != nullptr && word_count >= vocab_words,
+                      "think guard: bitmask buffer too small");
+-        if (!thinking_) return false;
++        if (!thinking_) return inner_ && inner_->is_active() && inner_->fill_bitmask(dst_words, word_count);
++        if (forcing_close()) {
++            std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
++            dst_words[close_id_ >> 5] |= uint32_t{1} << (close_id_ & 31);
++            return true;
++        }
+         std::memset(dst_words, 0xFF, static_cast<std::size_t>(vocab_words) * sizeof(uint32_t));
+         const int rem = vocab_size_ & 31;
+         if (rem != 0) dst_words[vocab_words - 1] = (uint32_t{1} << rem) - 1u;
+@@ -179,8 +186,12 @@ class ThinkGuard final : public TokenConstraint {
+ 
+     bool try_accept(int32_t token) override {
+         if (thinking_ && contains_token(stop_ids_, token)) return false;
+-        history_.push_back(thinking_);
++        if (forcing_close() && token != close_id_) return false;
++        const int inner_mark = inner_ ? inner_->checkpoint() : 0;
++        if (inner_ && !inner_->try_accept(token)) return false;
++        history_.push_back({thinking_, spent_, inner_mark});
+         if (thinking_ && contains_token(exit_ids_, token)) thinking_ = false;
++        else if (thinking_) ++spent_;
+         return true;
+     }
+ 
+@@ -195,16 +206,33 @@ class ThinkGuard final : public TokenConstraint {
+         const int cur = static_cast<int>(history_.size());
+         SEPPIA_CHECK(mark >= 0 && mark <= cur, "think guard: rollback mark out of range");
+         if (mark == cur) return;
+-        thinking_ = history_[static_cast<std::size_t>(mark)];
++        const Step& before = history_[static_cast<std::size_t>(mark)];
++        thinking_ = before.thinking;
++        spent_ = before.spent;
++        if (inner_) inner_->rollback_to(before.inner_mark);
+         history_.resize(static_cast<std::size_t>(mark));
+     }
+ 
+   private:
++    bool forcing_close() const noexcept {
++        return thinking_ && close_id_ >= 0 && close_id_ < vocab_size_ && budget_ > 0 && spent_ >= budget_;
++    }
++
++    struct Step {
++        bool thinking;
++        int spent;
++        int inner_mark;
++    };
++
+     int vocab_size_ = 0;
+     std::vector<int32_t> stop_ids_;
+     std::vector<int32_t> exit_ids_;
++    int32_t close_id_ = -1;
++    int budget_ = 0;
++    std::shared_ptr<TokenConstraint> inner_;
+     bool thinking_ = true;
+-    std::vector<bool> history_;
++    int spent_ = 0;
++    std::vector<Step> history_;
+ };
+ 
+ bool ends_inside_think(const ChatFormat::GrammarSpec& spec, std::span<const int32_t> prefill_ids) {
+@@ -274,12 +302,12 @@ void GrammarEngine::ensure_initialized() {
+ }
+ 
+ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
+-    const ResponseFormat& format, std::span<const int32_t> prefill_ids) {
++    const ResponseFormat& format, std::span<const int32_t> prefill_ids, int thinking_budget) {
+     if (!format.is_constrained()) {
+         const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
+         if (!ends_inside_think(spec, prefill_ids)) return nullptr;
+         return std::make_shared<ThinkGuard>(static_cast<int>(fmt_.tokenizer().vocab_size()),
+-                                            spec.hard_stop_ids, spec.think_exit_ids);
++                                            spec, thinking_budget);
+     }
+ 
+     xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
+@@ -309,9 +337,13 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
+ 
+     const bool start_active = !spec.trigger_token.has_value() ||
+                               contains_token(prefill_ids, *spec.trigger_token);
+-    return std::make_shared<GrammarConstraint>(compiled, vocab_size, spec.trigger_token,
+-                                               start_active, spec.soft_stop_token,
+-                                               spec.hard_stop_ids);
++    auto inner = std::make_shared<GrammarConstraint>(compiled, vocab_size, spec.trigger_token,
++                                                      start_active, spec.soft_stop_token,
++                                                      spec.hard_stop_ids);
++    if (thinking_budget > 0 && ends_inside_think(spec, prefill_ids)) {
++        return std::make_shared<ThinkGuard>(vocab_size, spec, thinking_budget, std::move(inner));
++    }
++    return inner;
+ }
+ 
+ }  // namespace seppia::text
+diff --git a/src/text/grammar.h b/src/text/grammar.h
+index b3184b3..e142000 100644
+--- a/src/text/grammar.h
++++ b/src/text/grammar.h
+@@ -38,7 +38,8 @@ class GrammarEngine {
+     GrammarEngine& operator=(const GrammarEngine&) = delete;
+ 
+     std::shared_ptr<TokenConstraint> create_constraint(const ResponseFormat& format,
+-                                                       std::span<const int32_t> prefill_ids);
++                                                       std::span<const int32_t> prefill_ids,
++                                                       int thinking_budget = 0);
+ 
+   private:
+     struct Impl;
+diff --git a/tests/cpu/text_grammar.cpp b/tests/cpu/text_grammar.cpp
+index a8cb8a1..fcb3873 100644
+--- a/tests/cpu/text_grammar.cpp
++++ b/tests/cpu/text_grammar.cpp
+@@ -225,6 +225,21 @@ void test_think_guard_masks_stops_while_thinking() {
+     c->accept(tool_open);
+     SEPPIA_TEST_CHECK(!c->is_active());
+     SEPPIA_TEST_CHECK(c->try_accept(im_end));
++
++    auto bounded = engine.create_constraint(rf, std::vector<int32_t>{think_start}, 2);
++    const int32_t token = tok.encode("a", false)[0];
++    bounded->accept(token);
++    const int before_limit = bounded->checkpoint();
++    bounded->accept(token);
++    SEPPIA_TEST_CHECK(!bounded->try_accept(token));
++    SEPPIA_TEST_CHECK(bounded->fill_bitmask(mask.data(), words));
++    SEPPIA_TEST_CHECK(bit_allowed(mask, think_end));
++    SEPPIA_TEST_CHECK(!bit_allowed(mask, token));
++    bounded->accept(think_end);
++    SEPPIA_TEST_CHECK(bounded->try_accept(im_end));
++    bounded->rollback_to(before_limit);
++    SEPPIA_TEST_CHECK(bounded->try_accept(token));
++    SEPPIA_TEST_CHECK(!bounded->try_accept(token));
+ }
+ 
+ void test_invalid_schema_throws() {

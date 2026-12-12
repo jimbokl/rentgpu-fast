@@ -1,0 +1,3 @@
+{"profile":"xhigh","case":"read","ok":true,"fileOK":true,"steps":["read","read"],"finish":"stop","output":183,"thinking":129,"seconds":1.976}
+{"profile":"xhigh","case":"edit","ok":true,"fileOK":true,"steps":["read","edit","read"],"finish":"stop","output":355,"thinking":238,"seconds":2.995}
+{"profile":"xhigh","case":"reason","ok":true,"fileOK":true,"steps":[],"finish":"stop","output":327,"thinking":323,"seconds":1.466}

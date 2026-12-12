@@ -1,0 +1,59 @@
+diff --git a/generation.ts b/generation.ts
+index f0c2674..307029d 100644
+--- a/generation.ts
++++ b/generation.ts
+@@ -15,12 +15,16 @@ export const agentLimits = [1, 2, 3] as const;
+ export const agentLimitSchema = z.literal(agentLimits);
+ export type AgentLimit = z.infer<typeof agentLimitSchema>;
+ export const defaultAgentLimit: AgentLimit = 3;
+-export const maxGenerationOutput = 65536;
++export const maxGenerationOutput = 131072;
++export const maxReasoningBudget = 65536;
++export const reasoningEffortSchema = z.enum(["off", "low", "high", "xhigh"]);
+ export const generationSchema = z.object({
+   context: z.literal(contextWindows),
+   maxOutput: z.number().int().min(128).max(maxGenerationOutput),
+   temperature: z.number().min(0).max(2).nullable(),
+   dflash: z.boolean(),
++  reasoningEffort: reasoningEffortSchema.optional(),
++  reasoningBudget: z.number().int().min(1).max(maxReasoningBudget).optional(),
+ }).refine(value => value.maxOutput < value.context, { path: ["maxOutput"], message: "Лимит ответа должен быть меньше контекстного окна." });
+ export type Generation = z.infer<typeof generationSchema>;
+ export const defaultGeneration: Generation = { context: 204800, maxOutput: 8192, temperature: null, dflash: true };
+@@ -40,10 +44,22 @@ export function profileGeneration(engine: EngineProfile, options: Generation, se
+     : options;
+ }
+ 
+-export function applyGeneration(body: unknown, options: Generation) {
++export function applyGeneration(body: unknown, options: Generation, engine: EngineProfile = "strata") {
+   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+   const updated = { ...body } as Record<string, unknown>;
+   if (updated.temperature == null && options.temperature !== null) updated.temperature = options.temperature;
++  if (engine !== "strata" && options.reasoningEffort !== undefined) {
++    const enabled = options.reasoningEffort !== "off";
++    updated.enable_thinking = enabled;
++    updated.reasoning_effort = enabled ? options.reasoningEffort : "none";
++    const kwargs = updated.chat_template_kwargs;
++    if (kwargs && typeof kwargs === "object" && !Array.isArray(kwargs)) {
++      updated.chat_template_kwargs = { ...kwargs, enable_thinking: enabled };
++    }
++  }
++  if (engine === seppiaDflashProfile && options.reasoningBudget !== undefined) {
++    updated.thinking_budget_tokens = options.reasoningBudget;
++  }
+   if (updated.max_tokens == null && updated.max_completion_tokens == null) {
+     updated.max_tokens = options.maxOutput;
+   } else {
+diff --git a/model-proxy.ts b/model-proxy.ts
+index 6f4beda..d59f8a3 100644
+--- a/model-proxy.ts
++++ b/model-proxy.ts
+@@ -129,7 +129,7 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
+       }
+       body = Buffer.concat(chunks, bytes);
+       try {
+-        const request = applyGeneration(JSON.parse(body.toString()), options);
++        const request = applyGeneration(JSON.parse(body.toString()), options, activeProfile);
+         body = Buffer.from(JSON.stringify(activeProfile === "strata" ? request : recoverToolLoop(request)));
+       }
+       catch { /* Let the model server handle a malformed payload. */ }
