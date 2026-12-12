@@ -1,4 +1,5 @@
 mod api;
+mod ghidra;
 use anyhow::{bail, ensure, Context, Result};
 use api::{clean, Profile};
 use clap::{Parser, Subcommand};
@@ -52,6 +53,32 @@ enum Action {
         think: bool,
         #[arg(long, default_value_t = 1536)]
         max: u32,
+    },
+    /// Декомпилировать выбранную функцию через Ghidra и восстановить C локально
+    Ghidra {
+        file: PathBuf,
+        #[arg(long, short = 'f', default_value = "func0")]
+        function: String,
+        #[arg(long)]
+        extract_only: bool,
+        #[arg(long)]
+        think: bool,
+    },
+    /// Добавить вызов REngine в Script Manager установленной Ghidra
+    InstallGhidra,
+    /// Восстановить C по тексту одной функции Ghidra (файл UTF-8 или stdin)
+    Recover {
+        #[arg(long)]
+        local_only: bool,
+        file: Option<PathBuf>,
+        #[arg(long)]
+        asm: Option<PathBuf>,
+        #[arg(long, value_parser = ["x86_64", "aarch64"])]
+        arch: Option<String>,
+        #[arg(long, default_value = "func0")]
+        name: String,
+        #[arg(long)]
+        think: bool,
     },
     /// Диалог без сохранения истории на диске
     Chat {
@@ -168,7 +195,10 @@ fn select(list: &Profiles, key: &str, start: bool) -> Result<()> {
             .context("Этот профиль использует внешний процесс. Проверьте адрес сервера.")?;
         ensure!(cfg!(windows), "Автозапуск доступен на Windows с WSL2");
         ensure!(
-            matches!(action, "qwen" | "stock" | "dflash" | "ngram" | "batch"),
+            matches!(
+                action,
+                "qwen" | "stock" | "dflash" | "ngram" | "batch" | "seppia"
+            ),
             "Неизвестный движок"
         );
         let run = |opts: &[&str]| -> Result<()> {
@@ -227,6 +257,48 @@ fn compare(first: &str, second: &str) -> Result<()> {
             .success(),
         "Не удалось сравнить результаты"
     );
+    Ok(())
+}
+fn recover(
+    profile: &Profile,
+    file: Option<PathBuf>,
+    asm: Option<PathBuf>,
+    arch: Option<String>,
+    name: &str,
+    think: bool,
+) -> Result<()> {
+    use std::process::Stdio;
+    let mut cmd = retest_python();
+    cmd.args(["prompt.py", "--name", name]);
+    if let Some(value) = arch {
+        cmd.args(["--arch", &value]);
+    }
+    if let Some(path) = asm {
+        cmd.arg("--asm").arg(path);
+    }
+    if let Some(path) = file {
+        cmd.stdin(fs::File::open(path)?);
+    } else {
+        ensure!(
+            !io::stdin().is_terminal(),
+            "Укажите текстовый файл или передайте псевдокод через stdin"
+        );
+        cmd.stdin(Stdio::inherit());
+    }
+    let built = cmd.stderr(Stdio::inherit()).output()?;
+    ensure!(
+        built.status.success(),
+        "Не удалось подготовить текст Ghidra"
+    );
+    let messages: Vec<Value> = serde_json::from_slice(&built.stdout)?;
+    profile.ready()?;
+    let stats = profile.answer(
+        &messages,
+        if think { 4096 } else { 1536 },
+        think,
+        &mut io::stdout(),
+    )?;
+    stats.show();
     Ok(())
 }
 fn check(
@@ -364,7 +436,7 @@ fn chat(p: &Profile, think: bool) -> Result<()> {
 fn shell(list: &Profiles, mut current: String) -> Result<()> {
     loop {
         status(list, &current);
-        println!("  1  Чат     2  Быстрый тест     3  Полный тест     4  Результаты\n  5  Выбрать работающий профиль    6  Переключить движок     0  Выход");
+        println!("  1  Чат     2  Быстрый тест     3  Полный тест     4  Результаты\n  5  Выбрать работающий профиль    6  Переключить движок\n  7  Восстановить C из файла Ghidra   0  Выход");
         let Some(s) = line("  › ")? else { break };
         let result = match s.as_str() {
             "0" | "q" | "exit" => break,
@@ -378,6 +450,20 @@ fn shell(list: &Profiles, mut current: String) -> Result<()> {
                 None,
             ),
             "4" => results(),
+            "7" => {
+                let Some(path) = line("  Путь к файлу с псевдокодом › ")?
+                else {
+                    break;
+                };
+                recover(
+                    lookup(list, &current)?,
+                    Some(PathBuf::from(path.trim_matches('"'))),
+                    None,
+                    None,
+                    "func0",
+                    false,
+                )
+            }
             "5" | "6" => {
                 let Some(k) = line("  Профиль › ")? else {
                     break;
@@ -420,6 +506,39 @@ fn main() -> Result<()> {
         Some(Action::Results) => results()?,
         Some(Action::Compare { first, second }) => compare(&first, &second)?,
         Some(Action::Chat { think }) => chat(lookup(&list, &current)?, think)?,
+        Some(Action::InstallGhidra) => ghidra::install()?,
+        Some(Action::Ghidra {
+            file,
+            function,
+            think,
+            extract_only,
+        }) => ghidra::run(
+            lookup(&list, &current)?,
+            &against_root.join(file),
+            &function,
+            think,
+            extract_only,
+        )?,
+        Some(Action::Recover {
+            local_only,
+            file,
+            asm,
+            arch,
+            name,
+            think,
+        }) => {
+            if local_only {
+                ghidra::local(lookup(&list, &current)?)?;
+            }
+            recover(
+                lookup(&list, &current)?,
+                file.map(|p| against_root.join(p)),
+                asm.map(|p| against_root.join(p)),
+                arch,
+                &name,
+                think,
+            )?;
+        }
         Some(Action::Ask { prompt, think, max }) => {
             use std::io::Read;
             let mut query = prompt.unwrap_or_default();

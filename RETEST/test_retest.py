@@ -9,7 +9,9 @@ from unittest import TestCase, mock
 
 import bench
 import fresh
+import matrix
 import prepare
+import prompt
 import report
 
 
@@ -39,6 +41,17 @@ class Fixtures(TestCase):
         self.assertTrue(
             all("Target C signature (must match exactly)" not in x["messages"][1]["content"] for x in t[:-3])
         )
+
+    def test_recover_prompt(self):
+        rows = bench.read(Path("data/fresh.jsonl"))
+        local = report.index(bench.read(Path("data/local.jsonl")))
+        for row in rows:
+            self.assertEqual(
+                prompt.build(row["ghidra_pseudo"], row["asm"], row["arch"]), local[row["task_id"]]["messages"]
+            )
+        for bad in ["", "text\x00"]:
+            with self.assertRaises(ValueError):
+                prompt.build(bad)
 
     def test_controls(self):
         for name, total in [("reference", 15948), ("reference-local", 1152)]:
@@ -151,6 +164,26 @@ class Comparison(TestCase):
                 report.paired([self.base], [dict(self.base, **bad)])
         with self.assertRaises(ValueError):
             report.index([self.base, self.base])
+
+    def test_matrix(self):
+        r = dict(
+            self.base,
+            model="A",
+            workers=1,
+            turns=1,
+            suite="local",
+            opt="O0",
+            tokens=3,
+            ttft=0.5,
+            finish="stop",
+            seconds=2,
+        )
+        fast = dict(r, model="B", seconds=1)
+        table = matrix.table({"old": [r], "fast": [fast]})
+        self.assertLess(table.index("| fast |"), table.index("| old |"))
+        for bad in [dict(workers=2), dict(turns=3), dict(oracle="new")]:
+            with self.assertRaises(ValueError):
+                matrix.table({"old": [r], "bad": [dict(fast, **bad)]})
 
     def test_grouped(self):
         a = [dict(self.base, id=str(i)) for i in range(3)]
