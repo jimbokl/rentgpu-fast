@@ -1,0 +1,44 @@
+{
+  "recall": {
+    "strict": {
+      "n": 6,
+      "clusters": 6,
+      "only_a": 1,
+      "only_b": 0,
+      "pp": -16.666666666666664,
+      "low": -50.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 6,
+      "clusters": 6,
+      "only_a": 1,
+      "only_b": 0,
+      "pp": -16.666666666666664,
+      "low": -50.0,
+      "high": 0.0
+    },
+    "unit": null
+  },
+  "edit-long": {
+    "strict": {
+      "n": 2,
+      "clusters": 1,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 2,
+      "clusters": 1,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": null
+  }
+}

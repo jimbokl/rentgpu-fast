@@ -1,0 +1,22 @@
+{
+  "speed": {
+    "strict": null,
+    "match": null,
+    "unit": null
+  },
+  "prose": {
+    "strict": null,
+    "match": null,
+    "unit": null
+  },
+  "analysis": {
+    "strict": null,
+    "match": null,
+    "unit": null
+  },
+  "new-code": {
+    "strict": null,
+    "match": null,
+    "unit": null
+  }
+}

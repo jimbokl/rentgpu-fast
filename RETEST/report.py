@@ -40,6 +40,7 @@ def merge(name, tasks, ref_path):
         h = hashlib.sha256(line(t).encode()).hexdigest()
         if h != a["hash"]:
             raise ValueError("task mismatch " + k)
+        runtime = a.get("timings") or {}
         base = dict(
             id=k,
             suite=t["suite"],
@@ -55,6 +56,10 @@ def merge(name, tasks, ref_path):
             input_tokens=a["usage"]["prompt_tokens"],
             cached_tokens=(a["usage"].get("prompt_tokens_details") or {}).get("cached_tokens"),
             reasoning_tokens=(a["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens"),
+            prefill_tokens=runtime.get("prompt_n"),
+            prefill_ms=runtime.get("prompt_ms"),
+            draft_tokens=runtime.get("draft_n"),
+            draft_accepted=runtime.get("draft_n_accepted"),
             chars=len(a["text"]),
             workers=a["workers"],
             thinking=a["thinking"],
@@ -117,9 +122,15 @@ def metrics(rows):
     chars = total("chars")
     inputs = total("input_tokens")
     cached = total("cached_tokens")
+    prompt = total("prefill_tokens")
+    prompt_ms = total("prefill_ms")
+    draft = total("draft_tokens")
+    accepted = total("draft_accepted")
     # Client-side throughput is meaningful only on sequential, single-turn requests.
     return dict(
         n=len(rows),
+        prefill_s=1000 * prompt / prompt_ms if prompt is not None and prompt_ms and single else None,
+        draft_pct=100 * accepted / draft if draft and accepted is not None else None,
         seconds=round(seconds, 3),
         latency50=percentile((a["seconds"] for a in rows), 0.5),
         latency95=percentile((a["seconds"] for a in rows), 0.95),
@@ -221,6 +232,18 @@ def table(name, stats):
     for group, m in stats.items():
         fields = "compiled match unit strict latency50 latency95 ttft50 visible50 decode_s tokens_s chars_s cached_pct solved_min".split()
         lines.append(f"| {group} | {m['n']} | " + " | ".join(fmt(m[k]) for k in fields) + " |")
+    if any(v["prefill_s"] is not None or v["draft_pct"] is not None for v in stats.values()):
+        lines.extend(
+            [
+                "",
+                "Server counters for uncached input and speculative decoding",
+                "",
+                "| Suite | Prefill tok/s | Draft accepted % |",
+                "|---|---:|---:|",
+            ]
+        )
+        for group, m in stats.items():
+            lines.append(f"| {group} | {fmt(m['prefill_s'])} | {fmt(m['draft_pct'])} |")
     return "\n".join(lines) + "\n"
 
 

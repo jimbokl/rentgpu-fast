@@ -42,6 +42,17 @@ class Fixtures(TestCase):
                 expected = job.name + ("-repair" if job.suite == "local-repair" else "")
                 self.assertEqual(job.against.name, "qwen" + expected[3:] + ".metrics.jsonl")
 
+    def test_weighted_server_timing(self):
+        rows = bench.read(Path("reports/3090/qwen-daily.metrics.jsonl"))[:2]
+        self.assertIsNone(report.metrics(rows)["draft_pct"])
+        rows[0].update(prefill_tokens=40, prefill_ms=10, draft_tokens=10, draft_accepted=1)
+        rows[1].update(prefill_tokens=10, prefill_ms=90, draft_tokens=90, draft_accepted=49)
+        self.assertEqual(report.metrics(rows)["draft_pct"], 50)
+        self.assertEqual(report.metrics(rows)["prefill_s"], 500)
+        rows[1]["turns"] = 2
+        self.assertIsNone(report.metrics(rows)["draft_pct"])
+        self.assertIsNone(report.metrics(rows)["prefill_s"])
+
     def test_sizes_and_ids(self):
         t = bench.read(Path("data/tasks.jsonl"))
         self.assertEqual(len(report.index(t)), 385)
