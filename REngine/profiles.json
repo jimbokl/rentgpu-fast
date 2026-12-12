@@ -1,0 +1,23 @@
+{
+  "qwen": {
+    "backend": "qwen",
+    "url": "http://127.0.0.1:8098/v1",
+    "model": "qwen4-35b-a3b-abliterated-q3-strata-1m",
+    "engine": "Seppia S4 · DFlash2",
+    "start": "qwen"
+  },
+  "rosetta": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-inkling2-mini-q5-k-m",
+    "engine": "llama.cpp · Q5_K_M",
+    "start": "stock"
+  },
+  "rosetta-draft": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-inkling2-mini-q5-k-m-dflash",
+    "engine": "llama.cpp · DFlash2",
+    "start": "dflash"
+  }
+}

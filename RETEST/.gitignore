@@ -1,0 +1,13 @@
+cache/
+data/
+tools/
+results/
+.venv/
+__pycache__/
+*.part
+*.gguf
+*.log
+*.pyc
+
+/target/
+.ruff_cache/

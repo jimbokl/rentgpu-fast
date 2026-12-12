@@ -1,0 +1,14 @@
+{
+  "data/eval_humaneval_track_b.jsonl": "0713ca68b4b87fc2288ae28578e6a11c2278c4737301495ee4c7b2ed52780f7c",
+  "data/eval_mbpp.jsonl": "49c679967ba9f9b18eb43b381e7fc7f35d51aaff90b4134e99ab48b1959f7e97",
+  "data/eval_zerocontam.jsonl": "de8502873daf1bd39326ab6da2f524643348c034cc50cba638c1d8134a5ef166",
+  "tools/official/LICENSE": "b603f935d970d75cf6ba4d28eac0821b898ce3f24aaa22fd11f337c09003f87f",
+  "tools/official/train/prompts.py": "899144e1cc8c875764206d7686b42284ef88002804935e58a0e54050345cbdcb",
+  "tools/official/train/task_io.py": "c9ae73624b155158965b6cd5020489fbefef6ea68cb6a647d83e2a6070c1235b",
+  "tools/official/verifier/__init__.py": "c735f6d0c29d08f5386ef81f7254b326c81fcdd00e34e5baeea60f4de9c0c5eb",
+  "tools/official/verifier/ast_audit.py": "be9ec572a49fafeb0a84c9491a14f5619b8906dfbcefbe88f917567987d5874b",
+  "tools/official/verifier/harness.py": "4d4496bc0c4cec21e7781ace16a8afd9d89372a8f175ec904819ef80482b073b",
+  "tools/official/verifier/reward.py": "012e7537bb086cf5961b997fd93dc59a646ab02f1bd07386e6f2802444469385",
+  "tools/official/verifier/sandbox.py": "273e0452df1e2bb8447ad9a3865b5f7af1df6387849a46ccb55fff6ee0e9bf5a",
+  "tools/official/verifier/signatures.py": "3e2a07205e0abfa07c3d60d3d7e9316bc46f33f3612aa159908d4c9b83927e4a"
+}
