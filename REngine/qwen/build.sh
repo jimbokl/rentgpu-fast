@@ -21,12 +21,25 @@ done
 base=$(ASTRA_HOME="$home" bash "$inputs/$astra/build.sh" source | tail -1)
 [[ -d "$base/src" && "$base" == "$home"/seppia-* ]]
 patches=("$here"/seppia-{budget-local,kv,q8}.patch)
-key=$(cat "${patches[@]}" | sha256sum | cut -c1-16)
+headers=()
+case "${QWEN_DECODE:-0}" in
+    0) ;;
+    1)
+        patches+=("$here/seppia-decode.patch")
+        headers=("$here/kernels/re_iq3s.cuh" "$here/kernels/re_top16.cuh")
+        ;;
+    *) echo "QWEN_DECODE must be 0 or 1" >&2; exit 2 ;;
+esac
+key=$(cat "${patches[@]}" "${headers[@]}" | sha256sum | cut -c1-16)
 src="$base-$key"
 if [[ ! -d "$src" ]]; then
     stage=$(mktemp -d "$home/patched.XXXXXXXX")
     cp -a "$base/." "$stage/"
     (cd "$stage" && git apply --no-index "${patches[@]}")
+    if (( ${#headers[@]} )); then
+        cp "${headers[0]}" "$stage/src/kernels/moe/"
+        cp "${headers[1]}" "$stage/src/models/common/"
+    fi
     mv -T "$stage" "$src"
 fi
 echo "$src"
@@ -50,4 +63,10 @@ else
         -lseppia_kernels_dense -lseppia_core_cuda -lseppia_core_host -Wl,--end-group \
         -L"$cuda/lib64" -Wl,-rpath,"$cuda/lib64" -lcudart -o "$build/check_requant"
     "$build/check_requant"
+    if (( ${#headers[@]} )); then
+        "$cuda/bin/nvcc" -std=c++20 -O3 -arch=sm_86 -DNDEBUG -DSEPPIA_HAS_CUDA=1 \
+            -I"$src/src" -I"$src/include" "$here/check_decode.cu" -L"$build" \
+            -lseppia_core_cuda -lseppia_core_host -o "$build/check_decode"
+        "$build/check_decode"
+    fi
 fi

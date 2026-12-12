@@ -1,0 +1,150 @@
+--- a/src/kernels/moe/up.cu
++++ b/src/kernels/moe/up.cu
+@@ -116,6 +116,8 @@
+     float mn;
+ };
+ 
++#include "kernels/moe/re_iq3s.cuh"
++
+ template <weights::ExpertFormat k_fmt>
+ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* sw, int sb, int l8) {
+     DecodedHalfRow<k_fmt> dec{};
+@@ -288,6 +290,14 @@
+     const int l8 = lane & 7;
+     const uint64_t pol = l2::policy<E>();
+ 
++    auto decode = [&](int sb) {
++        if constexpr (k_fmt == weights::ExpertFormat::iq3_s) {
++            return REGrid::shared().decode(s_w[warp], sb, l8);
++        } else {
++            return decode_sb_lane<k_fmt>(s_w[warp], sb, l8);
++        }
++    };
++    if constexpr (k_fmt == weights::ExpertFormat::iq3_s) REGrid::shared().init();
+     pdl_wait();
+     if (warp == 0) {
+         auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
+@@ -396,8 +406,8 @@
+ 
+         cp_async_wait<0>();
+         __syncwarp();
+-        const DecodedHalfRow<k_fmt> ga = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+-        const DecodedHalfRow<k_fmt> gb = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        const DecodedHalfRow<k_fmt> ga = decode(sb_a);
++        const DecodedHalfRow<k_fmt> gb = decode(sb_b);
+         __syncwarp();
+         cp_async_row(ur);
+ 
+@@ -416,8 +426,8 @@
+ 
+         cp_async_wait<0>();
+         __syncwarp();
+-        const DecodedHalfRow<k_fmt> ua = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+-        const DecodedHalfRow<k_fmt> ub = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        const DecodedHalfRow<k_fmt> ua = decode(sb_a);
++        const DecodedHalfRow<k_fmt> ub = decode(sb_b);
+         __syncwarp();
+         const int next_base = base + stride;
+         const int next_task = (next_base < total_tasks) ? task_for_round(next_base) : total_tasks;
+--- a/src/models/common/dflash2_kernels.cu
++++ b/src/models/common/dflash2_kernels.cu
+@@ -618,7 +618,9 @@
+     q6k_topk_write_stage<M, 128>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
+ }
+ 
+-template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict>
++#include "models/common/re_top16.cuh"
++
++template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict, bool Parallel = false>
+ __global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
+ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
+                             int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
+@@ -648,17 +650,21 @@
+     __shared__ int32_t sm_kth_id[M];
+ 
+     const int tid = static_cast<int>(threadIdx.x);
+-    for (int i = tid; i < M * top_k; i += k_threads) {
+-        const int pm = i / top_k;
+-        const int pk = i - pm * top_k;
+-        sm_vals[pm][pk] = -INFINITY;
+-        sm_ids[pm][pk] = 0x7FFFFFFF;
+-    }
+-    if (tid < M) {
+-        sm_kth_val[tid] = -INFINITY;
+-        sm_kth_id[tid] = 0x7FFFFFFF;
++    RETop16 candidates;
++    int tile = 0;
++    if constexpr (!Parallel) {
++        for (int i = tid; i < M * top_k; i += k_threads) {
++            const int pm = i / top_k;
++            const int pk = i - pm * top_k;
++            sm_vals[pm][pk] = -INFINITY;
++            sm_ids[pm][pk] = 0x7FFFFFFF;
++        }
++        if (tid < M) {
++            sm_kth_val[tid] = -INFINITY;
++            sm_kth_id[tid] = 0x7FFFFFFF;
++        }
++        __syncthreads();
+     }
+-    __syncthreads();
+ 
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+@@ -734,12 +740,21 @@
+ 
+         const float sum = seppia::kernels::dense::mma_cpasync_reduce_row<M, k_warps>(
+             sm.red, acc, tid, warp, rg, t, r0, valid_vocab);
+-        q6k_topk_ballot_insert<M>(sm.red[0], sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0,
+-                                  valid_vocab, top_k, tid, lane);
++        if constexpr (Parallel) {
++            const bool valid = (tid >> 4) < M && r0 + (tid & 15) < valid_vocab;
++            candidates.add(sum, valid, tile++, tid & 15);
++        } else {
++            q6k_topk_ballot_insert<M>(sm.red[0], sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0,
++                                      valid_vocab, top_k, tid, lane);
++        }
+         __syncthreads();
+     }
+ 
+-    q6k_topk_write_stage<M, k_threads>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
++    if constexpr (Parallel) {
++        if (tid < M * 16) candidates.store(tid >> 4, tid & 15, stage_vals, stage_ids);
++    } else {
++        q6k_topk_write_stage<M, k_threads>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
++    }
+ }
+ 
+ __global__ void __launch_bounds__(256)
+@@ -2155,12 +2170,13 @@
+            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
+ }
+ 
+-template <int MM, int Chunks, bool Gather>
++template <int MM, int Chunks, bool Gather, bool Parallel = false>
+ void launch_q6k_topk_cpasync_g(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
+                                const int32_t* row_map, int k, int valid_vocab, int top_k,
+                                const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                                int32_t* stage_ids) {
+-    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, Gather, seppia::kernels::l2::Evict::first>;
++    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, Gather, seppia::kernels::l2::Evict::first,
++                                         Parallel>;
+     static const cudaError_t carve =
+         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+     CUDA_CHECK(carve);
+@@ -2173,6 +2189,15 @@
+                              const int32_t* row_map, int k, int valid_vocab, int top_k,
+                              const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                              int32_t* stage_ids) {
++    if constexpr (MM == 7 && Chunks == 1) {
++        if (top_k == 16 && valid_vocab <= static_cast<int>(grid.x) * 32768) {
++            auto launch = row_map ? launch_q6k_topk_cpasync_g<MM, Chunks, true, true>
++                                  : launch_q6k_topk_cpasync_g<MM, Chunks, false, true>;
++            launch(grid, stream, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws,
++                   stage_vals, stage_ids);
++            return;
++        }
++    }
+     if (row_map != nullptr) {
+         launch_q6k_topk_cpasync_g<MM, Chunks, true>(grid, stream, w_bytes, row_map, k, valid_vocab,
+                                                     top_k, q8_qs_ws, q8_d_ws, stage_vals,

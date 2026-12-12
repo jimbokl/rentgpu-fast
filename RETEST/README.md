@@ -4,6 +4,7 @@
 
 - [Замеры на RTX 3090](reports/3090/) и [оболочка REngine на Rust](../REngine/README.md)
 - [Проверка движка Qwen S4](../REngine/qwen/README.md#повторение-замера) и [результаты по сценариям](reports/3090/qwen-engine.md)
+- [Тест генерации после первого токена](qwen_decode.py) и [сравнение CUDA-ядер REngine с S4](reports/3090/qwen-decode.md)
 - [Выбор архитектуры](notes/engine-decision.md) и [разбор результатов Forge-cyber-1](notes/forge-cyber-1.md)
 - [Профиль Rosetta в плагине для аренды](../docs/rosetta.md). RETEST может работать полностью локально, аренда для него не требуется.
 
