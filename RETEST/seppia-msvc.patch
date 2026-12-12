@@ -1,0 +1,14 @@
+--- a/src/kernels/dense/s8tc.cu
++++ b/src/kernels/dense/s8tc.cu
+@@ -1976,9 +1976,10 @@
+                 else if (sms >= 2 * n_qblk) split_s = 2;
+             }
++            using EvictionTag = std::decay_t<decltype(ev_c)>;
+             auto launch_m1 = [&](auto sp_c) {
+                 constexpr int k_sp = decltype(sp_c)::value;
+                 const dim3 grid(static_cast<unsigned>(n_qblk), static_cast<unsigned>(k_sp));
+                 CUDA_CHECK(pdl_launch(
+-                    s8tc_gated_mix_m1_kernel<Fmt, k_sp, k_ev>, grid, dim3((4 / k_sp) * 128), 0,
++                    s8tc_gated_mix_m1_kernel<Fmt, k_sp, EvictionTag::value>, grid, dim3((4 / k_sp) * 128), 0,
+                     stream, pdl, w_bytes, q8_qs, q8_ds, xn, k_sp > 1 ? split_partial : nullptr,
+                     k_sp > 1 ? split_done : nullptr, out_bf16, tap, spec.tap_col_offset, qs_o, ds_o,

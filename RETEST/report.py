@@ -125,6 +125,10 @@ def metrics(rows):
         latency95=percentile((a["seconds"] for a in rows), 0.95),
         ttft50=None if repaired else percentile((a["ttft"] for a in rows), 0.5),
         ttft95=None if repaired else percentile((a["ttft"] for a in rows), 0.95),
+        visible50=None if repaired else percentile((a.get("text_s") for a in rows), 0.5),
+        visible95=None if repaired else percentile((a.get("text_s") for a in rows), 0.95),
+        empty=None if repaired else sum(a.get("chars") == 0 for a in rows),
+        longest=None if repaired else max(a["tokens"] for a in rows),
         tokens=None if repaired else tokens,
         input_tokens=inputs,
         cached_tokens=cached,
@@ -211,11 +215,11 @@ def table(name, stats):
     lines = [
         "## " + name,
         "",
-        "| Suite | N | Built | Match | Units | All checks | p50 s | p95 s | TTFT p50 s | Decode tok/s | E2E tok/s | E2E chars/s | Cached % | Passed/min |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Suite | N | Built | Match | Units | All checks | p50 s | p95 s | TTFT p50 s | Visible p50 s | Decode tok/s | E2E tok/s | E2E chars/s | Cached % | Passed/min |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for group, m in stats.items():
-        fields = "compiled match unit strict latency50 latency95 ttft50 decode_s tokens_s chars_s cached_pct solved_min".split()
+        fields = "compiled match unit strict latency50 latency95 ttft50 visible50 decode_s tokens_s chars_s cached_pct solved_min".split()
         lines.append(f"| {group} | {m['n']} | " + " | ".join(fmt(m[k]) for k in fields) + " |")
     return "\n".join(lines) + "\n"
 

@@ -28,6 +28,27 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Action>,
 }
+#[derive(clap::Args, Clone, Copy, Default)]
+struct Reasoning {
+    /// Включить размышление. В профиле rosetta-65k действует большой лимит
+    #[arg(long)]
+    think: bool,
+    /// Запросить до 65 000 токенов рассуждения, 66 536 суммарно
+    #[arg(long, conflicts_with = "think")]
+    think65: bool,
+}
+impl Reasoning {
+    fn limits(self) -> (bool, u32) {
+        if self.think65 {
+            (true, api::DEEP_TOTAL)
+        } else if self.think {
+            (true, 4096)
+        } else {
+            (false, 1536)
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Список профилей, доступность локальных серверов и состояние видеокарты
@@ -49,9 +70,9 @@ enum Action {
     /// Отправить один запрос. Без аргумента читает stdin
     Ask {
         prompt: Option<String>,
-        #[arg(long)]
-        think: bool,
-        #[arg(long, default_value_t = 1536)]
+        #[command(flatten)]
+        mode: Reasoning,
+        #[arg(long, default_value_t = 1536, conflicts_with = "think65")]
         max: u32,
     },
     /// Декомпилировать выбранную функцию через Ghidra и восстановить C локально
@@ -61,8 +82,8 @@ enum Action {
         function: String,
         #[arg(long)]
         extract_only: bool,
-        #[arg(long)]
-        think: bool,
+        #[command(flatten)]
+        mode: Reasoning,
     },
     /// Добавить вызов REngine в Script Manager установленной Ghidra
     InstallGhidra,
@@ -77,13 +98,13 @@ enum Action {
         arch: Option<String>,
         #[arg(long, default_value = "func0")]
         name: String,
-        #[arg(long)]
-        think: bool,
+        #[command(flatten)]
+        mode: Reasoning,
     },
     /// Диалог без сохранения истории на диске
     Chat {
-        #[arg(long)]
-        think: bool,
+        #[command(flatten)]
+        mode: Reasoning,
     },
     /// Выполнить один из наборов RETEST
     Check {
@@ -169,10 +190,15 @@ fn status(list: &Profiles, current: &str) {
         }
     }
     println!();
+    let mut servers = BTreeMap::new();
     for (k, p) in list {
         let live = if p.start.is_none() {
             "внешний"
-        } else if p.ready().is_ok() {
+        } else if servers
+            .entry(&p.url)
+            .or_insert_with(|| p.models(true).unwrap_or_default())
+            .contains(&p.model)
+        {
             "готов"
         } else {
             "—"
@@ -188,7 +214,7 @@ fn status(list: &Profiles, current: &str) {
 }
 fn select(list: &Profiles, key: &str, start: bool) -> Result<()> {
     let p = lookup(list, key)?;
-    if start && p.ready().is_err() {
+    if start && !p.models(true).is_ok_and(|names| names.contains(&p.model)) {
         let action = p
             .start
             .as_deref()
@@ -197,7 +223,16 @@ fn select(list: &Profiles, key: &str, start: bool) -> Result<()> {
         ensure!(
             matches!(
                 action,
-                "qwen" | "stock" | "dflash" | "ngram" | "batch" | "seppia"
+                "qwen"
+                    | "stock"
+                    | "direct"
+                    | "dflash"
+                    | "ngram"
+                    | "batch"
+                    | "seppia"
+                    | "deep"
+                    | "long"
+                    | "native"
             ),
             "Неизвестный движок"
         );
@@ -222,8 +257,9 @@ fn select(list: &Profiles, key: &str, start: bool) -> Result<()> {
         if action == "qwen" {
             run(&["qwen"])?
         } else {
+            let served = p.models(true).unwrap_or_default();
             if list.values().any(|other| {
-                other.start.as_deref().is_some_and(|s| s != "qwen") && other.ready().is_ok()
+                other.url == p.url && other.start.is_some() && served.contains(&other.model)
             }) {
                 run(&["stop-rosetta"])?;
             }
@@ -265,8 +301,9 @@ fn recover(
     asm: Option<PathBuf>,
     arch: Option<String>,
     name: &str,
-    think: bool,
+    mode: Reasoning,
 ) -> Result<()> {
+    let (think, max) = mode.limits();
     use std::process::Stdio;
     let mut cmd = retest_python();
     cmd.args(["prompt.py", "--name", name]);
@@ -292,12 +329,7 @@ fn recover(
     );
     let messages: Vec<Value> = serde_json::from_slice(&built.stdout)?;
     profile.ready()?;
-    let stats = profile.answer(
-        &messages,
-        if think { 4096 } else { 1536 },
-        think,
-        &mut io::stdout(),
-    )?;
+    let stats = profile.answer(&messages, max, think, &mut io::stdout())?;
     stats.show();
     Ok(())
 }
@@ -344,10 +376,10 @@ fn check(
         cmd.status()?.success(),
         "Прогон {label} остановлен. Для продолжения повторите с --name {label}"
     );
-    let suffix = if suite == "local-repair" {
-        "-repair"
-    } else {
-        ""
+    let suffix = match suite {
+        "local-repair" => "-repair",
+        "daily" => "-daily",
+        _ => "",
     };
     println!("  Сохранено в RETEST/results/{label}{suffix}.md");
     Ok(())
@@ -407,7 +439,8 @@ fn line(msg: &str) -> Result<Option<String>> {
     }
     Ok(Some(s.trim().to_owned()))
 }
-fn chat(p: &Profile, think: bool) -> Result<()> {
+fn chat(p: &Profile, mode: Reasoning) -> Result<()> {
+    let (think, max) = mode.limits();
     p.ready()?;
     println!("\n  {}  /clear  /exit", p.model);
     let mut history = Vec::new();
@@ -422,12 +455,7 @@ fn chat(p: &Profile, think: bool) -> Result<()> {
             _ => {}
         }
         history.push(json!({"role":"user","content":input}));
-        let stats = p.answer(
-            &history,
-            if think { 4096 } else { 1536 },
-            think,
-            &mut io::stdout(),
-        )?;
+        let stats = p.answer(&history, max, think, &mut io::stdout())?;
         stats.show();
         history.push(json!({"role":"assistant","content":stats.text}));
     }
@@ -440,7 +468,7 @@ fn shell(list: &Profiles, mut current: String) -> Result<()> {
         let Some(s) = line("  › ")? else { break };
         let result = match s.as_str() {
             "0" | "q" | "exit" => break,
-            "1" => chat(lookup(list, &current)?, false),
+            "1" => chat(lookup(list, &current)?, Reasoning::default()),
             "2" | "3" => check(
                 lookup(list, &current)?,
                 &current,
@@ -461,7 +489,7 @@ fn shell(list: &Profiles, mut current: String) -> Result<()> {
                     None,
                     None,
                     "func0",
-                    false,
+                    Reasoning::default(),
                 )
             }
             "5" | "6" => {
@@ -505,18 +533,18 @@ fn main() -> Result<()> {
         Some(Action::Switch { name }) => select(&list, &name, true)?,
         Some(Action::Results) => results()?,
         Some(Action::Compare { first, second }) => compare(&first, &second)?,
-        Some(Action::Chat { think }) => chat(lookup(&list, &current)?, think)?,
+        Some(Action::Chat { mode }) => chat(lookup(&list, &current)?, mode)?,
         Some(Action::InstallGhidra) => ghidra::install()?,
         Some(Action::Ghidra {
             file,
             function,
-            think,
+            mode,
             extract_only,
         }) => ghidra::run(
             lookup(&list, &current)?,
             &against_root.join(file),
             &function,
-            think,
+            mode,
             extract_only,
         )?,
         Some(Action::Recover {
@@ -525,7 +553,7 @@ fn main() -> Result<()> {
             asm,
             arch,
             name,
-            think,
+            mode,
         }) => {
             if local_only {
                 ghidra::local(lookup(&list, &current)?)?;
@@ -536,10 +564,15 @@ fn main() -> Result<()> {
                 asm.map(|p| against_root.join(p)),
                 arch,
                 &name,
-                think,
+                mode,
             )?;
         }
-        Some(Action::Ask { prompt, think, max }) => {
+        Some(Action::Ask { prompt, mode, max }) => {
+            let (think, max) = if mode.think65 {
+                (true, api::DEEP_TOTAL)
+            } else {
+                (mode.think, max)
+            };
             use std::io::Read;
             let mut query = prompt.unwrap_or_default();
             if query.is_empty() {
@@ -613,6 +646,22 @@ mod tests {
             assert!(!valid(s))
         }
         assert!(valid("inkling-2.0"))
+    }
+    #[test]
+    fn deep_cli() {
+        for args in [
+            vec!["re", "chat"],
+            vec!["re", "ghidra", "sample.o"],
+            vec!["re", "recover"],
+            vec!["re", "ask"],
+        ] {
+            let mut deep = args.clone();
+            deep.push("--think65");
+            assert!(Cli::try_parse_from(&deep).is_ok());
+            deep.push("--think");
+            assert!(Cli::try_parse_from(&deep).is_err());
+        }
+        assert!(Cli::try_parse_from(["re", "ask", "--think65", "--max", "10"]).is_err());
     }
     #[test]
     fn builtin_profiles() {

@@ -4,7 +4,9 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import struct
 import time
 import zipfile
 from pathlib import Path
@@ -149,9 +151,76 @@ def runtime():
         print("SHA256 OK", name)
 
 
+def direct_template():
+    """Prefill Inkling's text channel exactly as Seppia does in no-thinking mode."""
+    with (CACHE / MODEL).open("rb") as f:
+        header = f.read(16 * 1024 * 1024)
+    key = b"tokenizer.chat_template"
+    pos = header.index(key) + len(key)
+    kind, length = struct.unpack_from("<IQ", header, pos)
+    template = header[pos + 12 : pos + 12 + length]
+    if (
+        kind != 8
+        or hashlib.sha256(template).hexdigest()
+        != "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+    ):
+        raise ValueError("unexpected Rosetta template")
+    suffix = (
+        b"{%- if add_generation_prompt and not enable_thinking -%}"
+        b"{{- '<|message_model|><|content_text|>' -}}{%- endif -%}"
+    )
+    (CACHE / "direct.jinja").write_bytes(template + suffix)
+
+
+def fetch_pinned(path, url, sha):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        tmp = path.with_suffix(".part")
+        with requests.get(url, stream=True, timeout=120) as r, tmp.open("wb") as out:
+            r.raise_for_status()
+            for block in r.iter_content(1024 * 1024):
+                out.write(block)
+        check(tmp, sha)
+        os.replace(tmp, path)
+    check(path, sha)
+
+
+def native():
+    """Fetch the shared Seppia/DFlash2 inputs on Windows, even if WSL is offline."""
+    rev = "b4a6fc94446e5b1cf1b6dcd05af448844f785618"
+    archive = CACHE / "seppia-src.tar.gz"
+    fetch_pinned(
+        archive,
+        "https://codeload.github.com/sfumato-ai/seppia/tar.gz/" + rev,
+        "8d3de6757ae2927dd6c64820e8795bf4be09617330023867840b17dd58d35363",
+    )
+    draft_url = "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/"
+    for name, sha in {
+        "config.json": "d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa",
+        "model.safetensors": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+    }.items():
+        fetch_pinned(CACHE / "dflash2" / name, draft_url + name, sha)
+    src = CACHE / "seppia"
+    src.mkdir(exist_ok=True)
+    if not (src / "CMakeLists.txt").is_file():
+        subprocess.run(["tar", "-xzf", str(archive), "--strip-components=1", "-C", str(src)], check=True)
+    for patch in ("seppia-q5_1.patch", "seppia-inkling-layout.patch", "seppia-msvc.patch"):
+        cmd = ["git", "-C", str(src), "apply"]
+        if subprocess.run(
+            cmd + ["--reverse", "--check", str(ROOT / patch)], stderr=subprocess.DEVNULL
+        ).returncode:
+            subprocess.run(cmd + ["--check", str(ROOT / patch)], check=True)
+            subprocess.run(cmd + [str(ROOT / patch)], check=True)
+    print("Seppia sources and DFlash2 ready")
+
+
 if __name__ == "__main__":
     if "runtime" in sys.argv:
         runtime()
+    elif "native" in sys.argv:
+        native()
+    elif "template" in sys.argv:
+        direct_template()
     elif "draft" in sys.argv:
         draft()
     else:

@@ -115,6 +115,10 @@ def ask(url, model, t, backend, thinking=False):
         body.pop("chat_template_kwargs")
     if backend == "qwen" and thinking:
         body.update(enable_thinking=True, reasoning_effort="high", thinking_budget_tokens=2560)
+    if "thinking_budget_tokens" in t:
+        if not thinking or backend == "generic":
+            raise ValueError("thinking budget requires a supported reasoning profile")
+        body.update(enable_thinking=True, thinking_budget_tokens=t["thinking_budget_tokens"])
     start = time.perf_counter()
     first = first_text = finish = usage = timings = None
     answer = ""
@@ -306,7 +310,19 @@ def main():
     p.add_argument(
         "--suite",
         default="quick",
-        choices=["smoke", "quick", "full", "zero", "local", "purpose", "replay", "think", "speed", "context"],
+        choices=[
+            "smoke",
+            "quick",
+            "full",
+            "zero",
+            "local",
+            "purpose",
+            "replay",
+            "think",
+            "think65",
+            "speed",
+            "context",
+        ],
     )
     args = p.parse_args()
     url, model = connection(args)
@@ -314,7 +330,7 @@ def main():
     name = args.name or args.backend + ("" if suite == "full" else "-" + suite)
     filename = "tasks" if suite == "full" else suite
     tasks = read(DATA / (filename + ".jsonl"))
-    run(tasks, name, args.backend, url, model, suite == "think", args.workers)
+    run(tasks, name, args.backend, url, model, suite in ("think", "think65"), args.workers)
 
 
 if __name__ == "__main__":

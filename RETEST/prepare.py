@@ -77,6 +77,8 @@ def main():
     subset("smoke", tasks[:6])
     subset("quick", tasks[:30])
     subset("think", [dict(t, max_tokens=4096) for t in tasks[:24]])
+    subset("think65", [dict(t, max_tokens=66536, thinking_budget_tokens=65000) for t in tasks[:24]])
+    subset("think65-smoke", [dict(t, max_tokens=66536, thinking_budget_tokens=65000) for t in tasks[:6]])
     subset("zero", [t for t in tasks if t["suite"] == "zerocontam"])
     subset("replay", tasks[-3:])
     original = runpy.run_path("../benchmarks/run.py")

@@ -1,0 +1,87 @@
+--- a/src/models/inkling2/weights.cpp
++++ b/src/models/inkling2/weights.cpp
+@@ -87,6 +87,46 @@
+     }
+ 
++    bool uses_llama_layout() const {
++        return is_gguf_ && bundle_.contains("output_res_query.weight");
++    }
++
+     std::string tensor_name(TensorRole role, int layer = -1) const {
+-        return is_gguf_ ? gguf_name(role, layer) : safetensors_name(role, layer);
++        if (!is_gguf_) return safetensors_name(role, layer);
++        if (!uses_llama_layout()) return gguf_name(role, layer);
++        const std::string prefix = "blk." + std::to_string(layer) + ".";
++        switch (role) {
++            case TensorRole::final_query: return "output_res_query.weight";
++            case TensorRole::attn_wsink: return prefix + "attn_sink_proj.weight";
++            case TensorRole::attn_q_scale: return prefix + "attn_q_clip.weight";
++            case TensorRole::attn_r_scale: return prefix + "attn_rel_clip.weight";
++            case TensorRole::attn_rel_proj: return prefix + "attn_rel_bias.weight";
++            case TensorRole::attn_k_sconv_static:
++            case TensorRole::attn_k_sconv_weight: return prefix + "attn_k_conv.weight";
++            case TensorRole::attn_v_sconv_static:
++            case TensorRole::attn_v_sconv_weight: return prefix + "attn_v_conv.weight";
++            case TensorRole::attn_sconv_weight: return prefix + "attn_post_conv.weight";
++            case TensorRole::mlp_sconv_weight: return prefix + "ffn_post_conv.weight";
++            case TensorRole::router_bias: return prefix + "exp_probs_b.bias";
++            case TensorRole::attn_res_query: return prefix + "attn_res_query.weight";
++            case TensorRole::mlp_res_query: return prefix + "ffn_res_query.weight";
++            case TensorRole::attn_wk_dyn: return prefix + "attn_k_conv_proj.weight";
++            case TensorRole::attn_wv_dyn: return prefix + "attn_v_conv_proj.weight";
++            case TensorRole::q_input_norm: return prefix + "attn_q_inp_norm.weight";
++            case TensorRole::k_input_norm: return prefix + "attn_k_inp_norm.weight";
++            case TensorRole::v_input_norm: return prefix + "attn_v_inp_norm.weight";
++            case TensorRole::loop_attn_down: return prefix + "loop_q_ctrl_down.weight";
++            case TensorRole::loop_attn_forget: return prefix + "loop_q_ctrl_forget.weight";
++            case TensorRole::loop_attn_gain: return prefix + "loop_q_ctrl_gain.weight";
++            case TensorRole::loop_k_down: return prefix + "loop_k_ctrl_down.weight";
++            case TensorRole::loop_k_forget: return prefix + "loop_k_ctrl_forget.weight";
++            case TensorRole::loop_k_gain: return prefix + "loop_k_ctrl_gain.weight";
++            case TensorRole::loop_v_down: return prefix + "loop_v_ctrl_down.weight";
++            case TensorRole::loop_v_forget: return prefix + "loop_v_ctrl_forget.weight";
++            case TensorRole::loop_v_gain: return prefix + "loop_v_ctrl_gain.weight";
++            case TensorRole::loop_mlp_down: return prefix + "loop_ffn_ctrl_down.weight";
++            case TensorRole::loop_mlp_forget: return prefix + "loop_ffn_ctrl_forget.weight";
++            case TensorRole::loop_mlp_gain: return prefix + "loop_ffn_ctrl_gain.weight";
++            default: return gguf_name(role, layer);
++        }
+     }
+ 
+@@ -100,4 +140,35 @@
+ 
+     std::vector<float> host_f32(TensorRole role, int layer = -1) const {
+-        return bundle_.read_f32(tensor_name(role, layer));
++        if (!uses_llama_layout()) return bundle_.read_f32(tensor_name(role, layer));
++        // Undo the layout conventions of llama.cpp b13171 conversion/inkling2.py.
++        if (role == TensorRole::loop_cross_pass_queries || role == TensorRole::loop_cross_pass_kv_queries) {
++            std::vector<float> rows;
++            const int j = role == TensorRole::loop_cross_pass_queries ? 0 : 1;
++            for (int l = k_loop_start; l < k_loop_end; ++l) {
++                const auto block = bundle_.read_f32("blk." + std::to_string(l) + ".loop_msg_query.weight");
++                SEPPIA_CHECK(block.size() == 4 * k_hidden, "wrong loop query count");
++                for (int r : {j, 3 - j}) {
++                    rows.insert(rows.end(), block.begin() + r * k_hidden, block.begin() + (r + 1) * k_hidden);
++                }
++            }
++            return rows;
++        }
++        auto a = bundle_.read_f32(tensor_name(role, layer));
++        if (role == TensorRole::attn_rel_proj) {
++            SEPPIA_CHECK(a.size() == k_d_rel * k_rel_extent, "invalid relation bias");
++            auto b = a;
++            for (int r = 0; r < k_d_rel; ++r)
++                for (int c = 0; c < k_rel_extent; ++c)
++                    b[r * k_rel_extent + c] = a[c * k_d_rel + r];
++            return b;
++        }
++        if (role == TensorRole::attn_k_sconv_static || role == TensorRole::attn_v_sconv_static) {
++            SEPPIA_CHECK(a.size() == k_conv_k * k_kv_dim, "invalid static conv");
++            auto b = a;
++            for (int t = 0; t < k_conv_k; ++t)
++                for (int c = 0; c < k_kv_dim; ++c)
++                    b[t * k_kv_dim + c] = a[c * k_conv_k + (k_conv_k - 1 - t)];
++            return b;
++        }
++        return a;
+     }

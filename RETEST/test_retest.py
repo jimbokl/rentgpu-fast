@@ -1,5 +1,6 @@
 """Run with python -m unittest -v after python prepare.py. No server needed."""
 
+import argparse
 import collections
 import hashlib
 import json
@@ -13,6 +14,7 @@ import matrix
 import prepare
 import prompt
 import report
+import retest
 
 
 def response(chunks):
@@ -28,6 +30,18 @@ def event(obj):
 
 
 class Fixtures(TestCase):
+    def test_series(self):
+        for suite, count in (("daily", 3), ("series", 6)):
+            args = argparse.Namespace(
+                suite=suite, name="run", against=Path("reports/3090/qwen.metrics.jsonl")
+            )
+            jobs = list(retest.plan(args))
+            self.assertEqual(len(jobs), count)
+            for job in jobs:
+                self.assertTrue(job.against.is_file())
+                expected = job.name + ("-repair" if job.suite == "local-repair" else "")
+                self.assertEqual(job.against.name, "qwen" + expected[3:] + ".metrics.jsonl")
+
     def test_sizes_and_ids(self):
         t = bench.read(Path("data/tasks.jsonl"))
         self.assertEqual(len(report.index(t)), 385)
@@ -105,6 +119,16 @@ class Streaming(TestCase):
                 self.assertEqual(a["text"], "int x;")
                 self.assertLessEqual(a["ttft"], a["text_s"])
                 self.assertEqual(a["usage"]["completion_tokens"], 11)
+
+    def test_deep_budget(self):
+        deep = bench.read(Path("data/think65.jsonl"))
+        self.assertEqual(len(deep), 24)
+        for backend in ("qwen", "rosetta"):
+            with mock.patch("bench.requests.post", return_value=response(self.events)) as post:
+                bench.ask("http://localhost/v1", "test", deep[0], backend, True)
+                body = post.call_args.kwargs["json"]
+                self.assertEqual((body["thinking_budget_tokens"], body["max_tokens"]), (65000, 66536))
+                self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
 
     def test_truncated_or_errored(self):
         for chunks in (self.events[:-1], self.events[:2] + self.events[-1:], [event({"error": "gone"})]):

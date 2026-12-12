@@ -99,6 +99,32 @@ cargo build --locked --release
 
 Команда `switch` вызывает [serve.ps1](../RETEST/serve.ps1) в Windows. Она требует уже установленных весов и рабочего WSL-профиля. На время другого профиля локальный сервер Qwen недоступен. Команда останавливает только опознанный локальный процесс, проверяет занятость, загружает выбранный профиль и сверяет его ID. Для внешних профилей управляйте процессом отдельно. REngine не открывает аренду и не меняет провайдер BB.
 
+## Проверка модели за один запуск
+
+```powershell
+.\start.cmd -p candidate check daily --name v01 --against ..\RETEST\reports\3090\qwen.metrics.jsonl
+.\start.cmd -p candidate check series --name v02 --against ..\RETEST\reports\3090\qwen.metrics.jsonl
+.\start.cmd compare qwen-daily v01-daily
+.\start.cmd compare qwen-local-repair v02-local-repair
+```
+
+Команда `daily` проводит отбор на 75 запросах. Для полного замера используйте `series`. Путь к основному файлу метрик определяет имена файлов для остальных наборов. Повторите команду с тем же именем после обрыва. Для нового замера выберите другое имя.
+
+## До 65 000 токенов на рассуждение
+
+```powershell
+.\start.cmd switch rosetta-65k
+.\start.cmd ask --think65 "Как проверить устойчивость сортировки?"
+.\start.cmd check think65-smoke --name ros-long-01
+.\start.cmd switch qwen
+.\start.cmd ghidra .\sample.o -f func0 --think65
+.\start.cmd chat --think65
+```
+
+Параметр `--think65` работает с `ask`, `recover`, `ghidra` и `chat`. У Qwen используется уже настроенное большое окно. Для Rosetta переключитесь на `rosetta-65k` с контекстом 81 920 и кэшем Q8. В этом профиле `--think` тоже выбирает большой бюджет. В обычном режиме размышление выключено. Для быстрого восстановления C выбирайте `qwen` или `rosetta-draft`.
+
+REngine отправляет запрос на 65 000 токенов размышления и ставит общий предел 66 536. Разделение этих лимитов зависит от движка. В [пробном замере](../RETEST/reports/3090/ros-pilot65.md) llama.cpp потратил все 66 536 токенов одного задания без видимого текста. Если это произошло, оболочка выдаёт ошибку. При повторе без `--think` и `--think65` модель сразу переходит к ответу.
+
 ## Разработка
 
 ```bash
@@ -108,3 +134,5 @@ cargo test --locked --release
 ```
 
 [Выбор архитектуры и критерии дальнейшей разработки](../RETEST/notes/engine-decision.md).
+
+Для проверки связи с Ghidra без модели выполните в Windows `powershell -NoProfile -File .\test-ghidra.ps1`. Ключ `-Live` дополнительно проверит, что локальная модель возвращает функцию. Для обоих вариантов нужны Ghidra и Clang в WSL.

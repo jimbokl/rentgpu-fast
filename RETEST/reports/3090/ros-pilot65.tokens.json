@@ -1,0 +1,38 @@
+[
+  {
+    "id": "zc_ev_0011_float_weighted_norm_O0",
+    "completion_tokens": 2568,
+    "visible_retokenized": 130,
+    "nonvisible_estimate": 2438
+  },
+  {
+    "id": "he_930_O2",
+    "completion_tokens": 1511,
+    "visible_retokenized": 212,
+    "nonvisible_estimate": 1299
+  },
+  {
+    "id": "he_920_O0",
+    "completion_tokens": 1504,
+    "visible_retokenized": 111,
+    "nonvisible_estimate": 1393
+  },
+  {
+    "id": "he_993_O1",
+    "completion_tokens": 66536,
+    "visible_retokenized": 0,
+    "nonvisible_estimate": 66536
+  },
+  {
+    "id": "zc_ev_0054_binary_search_variant_O2",
+    "completion_tokens": 9271,
+    "visible_retokenized": 271,
+    "nonvisible_estimate": 9000
+  },
+  {
+    "id": "mbpp_cdafc6a51054_O2",
+    "completion_tokens": 188,
+    "visible_retokenized": 24,
+    "nonvisible_estimate": 164
+  }
+]

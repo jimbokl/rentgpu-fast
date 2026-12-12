@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
+pub const DEEP_TOTAL: u32 = 65_000 + 1536;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -62,21 +64,25 @@ impl Profile {
         req
     }
 
-    pub fn ready(&self) -> Result<()> {
+    pub fn models(&self, fast: bool) -> Result<Vec<String>> {
         let url = format!("{}/models", self.url.trim_end_matches('/'));
-        let result: Value = self
-            .request(self.client(5)?.get(url))
-            .send()?
-            .error_for_status()?
-            .json()?;
-        let names: Vec<_> = result["data"]
+        let mut req = self.request(self.client(5)?.get(url));
+        if fast {
+            req = req.timeout(Duration::from_millis(250));
+        }
+        let result: Value = req.send()?.error_for_status()?.json()?;
+        Ok(result["data"]
             .as_array()
             .context("Нет списка /models")?
             .iter()
-            .filter_map(|m| m["id"].as_str())
-            .collect();
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    pub fn ready(&self) -> Result<()> {
+        let names = self.models(false)?;
         ensure!(
-            names.contains(&self.model.as_str()),
+            names.contains(&self.model),
             "Сервер загрузил другую модель: {:?}",
             names
         );
@@ -84,6 +90,9 @@ impl Profile {
     }
 
     fn body(&self, messages: &[Value], max: u32, think: bool) -> Value {
+        let deep =
+            think && (matches!(self.start.as_deref(), Some("deep" | "long")) || max == DEEP_TOTAL);
+        let max = if deep { DEEP_TOTAL } else { max };
         let mut body = json!({"model":self.model,"messages":messages,"temperature":0,"max_tokens":max,"stream":true,"stream_options":{"include_usage":true}});
         match self.backend.as_str() {
             "qwen" => body["chat_template_kwargs"] = json!({"enable_thinking":think}),
@@ -92,6 +101,13 @@ impl Profile {
                     json!({"enable_thinking":think,"reasoning_effort":if think{0.95}else{0.0}})
             }
             _ => {}
+        }
+        if deep {
+            body["thinking_budget_tokens"] = json!(65_000);
+            body["enable_thinking"] = json!(true);
+            if self.backend == "qwen" {
+                body["reasoning_effort"] = json!("high");
+            }
         }
         body
     }
@@ -103,8 +119,14 @@ impl Profile {
         think: bool,
         out: &mut impl Write,
     ) -> Result<Stats> {
+        if think && max == DEEP_TOTAL {
+            ensure!(
+                matches!(self.start.as_deref(), Some("qwen" | "deep" | "long")),
+                "Для 65K выберите qwen или rosetta-65k"
+            );
+        }
         let req = self
-            .request(self.client(600)?.post(format!(
+            .request(self.client(if think { 3600 } else { 600 })?.post(format!(
                 "{}/chat/completions",
                 self.url.trim_end_matches('/')
             )))
@@ -192,6 +214,12 @@ fn stream(input: impl BufRead, out: &mut impl Write, start: Instant) -> Result<S
         done && !res.finish.is_empty(),
         "Поток остановился до подтверждения завершения"
     );
+    ensure!(
+        !res.text.trim().is_empty(),
+        "Модель не вернула текст (завершение {}, токенов {}). Попробуйте прямой ответ без --think.",
+        res.finish,
+        res.tokens.unwrap_or_default()
+    );
     Ok(res)
 }
 
@@ -208,6 +236,18 @@ mod tests {
         }
     }
     #[test]
+    fn deep_reserves_output() {
+        let mut p = profile("rosetta");
+        p.start = Some("deep".into());
+        let deep = p.body(&[], 4096, true);
+        assert_eq!(deep["thinking_budget_tokens"], 65000);
+        assert_eq!(deep["max_tokens"], 66536);
+        assert!(p
+            .body(&[], 1536, false)
+            .get("thinking_budget_tokens")
+            .is_none());
+    }
+    #[test]
     fn no_thinking_leak() {
         let body="data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\ndata: {\"usage\":{\"completion_tokens\":10},\"choices\":[]}\ndata: [DONE]\n";
         let mut buf = Vec::new();
@@ -215,6 +255,11 @@ mod tests {
         assert_eq!(buf, b"ok");
         assert_eq!(r.text, "ok");
         assert_eq!(r.tokens, Some(10));
+    }
+    #[test]
+    fn empty_length_is_an_error() {
+        let s = "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n";
+        assert!(stream(s.as_bytes(), &mut Vec::new(), Instant::now()).is_err());
     }
     #[test]
     fn incomplete_sse() {

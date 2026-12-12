@@ -123,7 +123,7 @@ pub fn run(
     profile: &Profile,
     file: &Path,
     function: &str,
-    think: bool,
+    mode: crate::Reasoning,
     extract_only: bool,
 ) -> Result<()> {
     ensure!(
@@ -200,7 +200,7 @@ pub fn run(
         Some(dir.join("asm.txt")),
         (arch != "unknown").then_some(arch),
         "func0",
-        think,
+        mode,
     )
 }
 

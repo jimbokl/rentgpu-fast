@@ -1,0 +1,107 @@
+--- a/src/core/gguf.cpp
++++ b/src/core/gguf.cpp
+@@ -172,4 +172,5 @@
+         case 2:  return weights::Storage::q4_0;
+         case 6:  return weights::Storage::q5_0;
++        case 7:  return weights::Storage::q5_1;
+         case 8:  return weights::Storage::q8_0;
+         case 12: return weights::Storage::q4_k;
+--- a/include/seppia/weights.h
++++ b/include/seppia/weights.h
+@@ -40,4 +40,5 @@
+     mxfp4,
+     nvfp4_ggml,
++    q5_1,
+ };
+ 
+@@ -86,4 +87,5 @@
+     {"q4_0", ExpertFormat::q4_0},
+     {"q5_0", ExpertFormat::q5_0},
++    {"q5_1", ExpertFormat::q5_1},
+     {"q8_0", ExpertFormat::q8_0},
+     {"q4_k", ExpertFormat::q4_k},
+@@ -174,4 +176,5 @@
+         case Storage::q4_0:       qk = 32;  block_bytes = 18;  break;
+         case Storage::q5_0:       qk = 32;  block_bytes = 22;  break;
++        case Storage::q5_1:       qk = 32;  block_bytes = 24;  break;
+         case Storage::q8_0:       qk = 32;  block_bytes = 34;  break;
+         case Storage::q4_k:       qk = 256; block_bytes = 144; break;
+--- a/src/kernels/common/expert_types.h
++++ b/src/kernels/common/expert_types.h
+@@ -22,4 +22,5 @@
+     mxfp4,
+     exl3,
++    q5_1,
+ };
+ 
+--- a/src/models/common/weight_helpers.h
++++ b/src/models/common/weight_helpers.h
+@@ -45,4 +45,5 @@
+         case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;
+         case weights::Storage::q5_0: return weights::ExpertFormat::q5_0;
++        case weights::Storage::q5_1: return weights::ExpertFormat::q5_1;
+         default: return std::nullopt;
+     }
+--- a/src/kernels/common/quant_blocks.cuh
++++ b/src/kernels/common/quant_blocks.cuh
+@@ -16,4 +16,5 @@
+ inline constexpr int k_qk_q4_0 = 32;
+ inline constexpr int k_qk_q5_0 = 32;
++inline constexpr int k_qk_q5_1 = 32;
+ inline constexpr int k_qk_q8_0 = 32;
+ inline constexpr int k_qk_q4_k = 256;
+@@ -36,4 +37,11 @@
+ };
+ static_assert(sizeof(BlockQ5_0) == 22);
++
++struct BlockQ5_1 {
++    uint16_t scale, minimum;
++    uint8_t high[4];
++    uint8_t packed[16];
++};
++static_assert(sizeof(BlockQ5_1) == 24);
+ 
+ struct BlockQ8_0 {
+@@ -207,4 +215,16 @@
+ }
+ 
++SEPPIA_HD void dequant_block(const BlockQ5_1& block, float* values) {
++    const float d = quant_f16_to_f32(block.scale);
++    const float m = quant_f16_to_f32(block.minimum);
++    const uint32_t mask = load_u32_unaligned(block.high);
++    for (int i = 0; i < 16; ++i) {
++        const uint32_t low = block.packed[i] & 15u;
++        const uint32_t high = block.packed[i] >> 4;
++        values[i] = m + d * static_cast<float>(low + 16 * ((mask >> i) & 1u));
++        values[i + 16] = m + d * static_cast<float>(high + 16 * ((mask >> (i + 16)) & 1u));
++    }
++}
++
+ SEPPIA_HD void dequant_block(const BlockIQ4_NL& blk, float* out) {
+     const float d = quant_f16_to_f32(blk.d);
+--- a/src/kernels/moe/moe_device.cuh
++++ b/src/kernels/moe/moe_device.cuh
+@@ -480,4 +480,5 @@
+         case ExpertFormat::q4_0:   return 32;
+         case ExpertFormat::q5_0:   return 32;
++        case ExpertFormat::q5_1:   return 32;
+         case ExpertFormat::q8_0:   return 32;
+         case ExpertFormat::q4_k:   return 256;
+@@ -503,4 +504,5 @@
+         case ExpertFormat::q4_0:   return (c / 32) * sizeof(BlockQ4_0);
+         case ExpertFormat::q5_0:   return (c / 32) * sizeof(BlockQ5_0);
++        case ExpertFormat::q5_1:   return (c / 32) * sizeof(BlockQ5_1);
+         case ExpertFormat::q8_0:   return (c / 32) * sizeof(BlockQ8_0);
+         case ExpertFormat::q4_k:   return (c / 256) * sizeof(BlockQ4_K);
+@@ -574,4 +576,5 @@
+         if constexpr (k_fmt == ExpertFormat::q4_0) dq32(BlockQ4_0{});
+         else if constexpr (k_fmt == ExpertFormat::q5_0) dq32(BlockQ5_0{});
++        else if constexpr (k_fmt == ExpertFormat::q5_1) dq32(BlockQ5_1{});
+         else if constexpr (k_fmt == ExpertFormat::q8_0) dq32(BlockQ8_0{});
+         else if constexpr (k_fmt == ExpertFormat::iq4_nl) dq32(BlockIQ4_NL{});
+@@ -2598,4 +2601,5 @@
+         case ExpertFormat::q4_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_0>{}); return;
+         case ExpertFormat::q5_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_0>{}); return;
++        case ExpertFormat::q5_1:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q5_1>{}); return;
+         case ExpertFormat::q8_0:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q8_0>{}); return;
+         case ExpertFormat::q4_k:   fn(std::integral_constant<ExpertFormat, ExpertFormat::q4_k>{}); return;

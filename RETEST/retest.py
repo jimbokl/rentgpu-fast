@@ -42,6 +42,7 @@ def main():
         "--suite",
         default="quick",
         choices=[
+            *PACKS,
             "smoke",
             "quick",
             "full",
@@ -51,6 +52,8 @@ def main():
             "purpose",
             "replay",
             "think",
+            "think65",
+            "think65-smoke",
             "speed",
             "context",
         ],
@@ -63,6 +66,42 @@ def main():
     if args.min_pass is not None and (not 0 <= args.min_pass <= 100 or args.suite == "speed"):
         p.error("--min-pass needs a graded suite and a percentage from 0 to 100")
     prepare.main()
+    if args.suite in PACKS and (args.min_pass is not None or args.max_p95 is not None):
+        p.error("set thresholds on an individual suite")
+    runs = list(plan(args))
+    for run in runs:
+        if run.against and not run.against.is_file():
+            p.error(f"missing baseline: {run.against}")
+    url, model = bench.connection(args)
+    for run in runs:
+        execute(run, url, model, p)
+
+
+PACKS = {
+    "daily": ("quick", "purpose", "speed"),
+    "series": ("full", "local", "local-repair", "purpose", "speed", "context"),
+}
+
+
+def plan(args):
+    if args.suite not in PACKS:
+        yield args
+        return
+    root = args.name or args.backend
+    ext = ".metrics.jsonl"
+    if args.against and not args.against.name.endswith(ext):
+        raise ValueError("use the full baseline .metrics.jsonl as the prefix for the set")
+    for suite in PACKS[args.suite]:
+        item = argparse.Namespace(**vars(args))
+        item.suite = suite
+        suffix = {"quick": "-daily", "full": ""}.get(suite, "-" + suite)
+        item.name = root + suffix.removesuffix("-repair")
+        if args.against:
+            item.against = args.against.with_name(args.against.name.removesuffix(ext) + suffix + ext)
+        yield item
+
+
+def execute(args, url, model, p):
     repair = args.suite == "local-repair"
     s = "local" if repair else args.suite
     name = args.name or args.backend + ("" if s == "full" else "-" + s)
@@ -70,7 +109,15 @@ def main():
     if not path.exists():
         p.error("build the fresh inputs first")
     tasks = read(path)
-    url, model = bench.connection(args)
+    if s.startswith("think65"):
+        if args.backend == "generic":
+            p.error("think65 requires a compatible backend")
+        if (
+            args.backend == "rosetta"
+            and model.startswith("rosetta-")
+            and not model.endswith(("-long", "-c98304"))
+        ):
+            p.error("switch to rosetta-65k with 81920 context for this suite")
     if not args.skip_warmup and not (OUT / (name + ".jsonl")).exists():
         warm = dict(
             id="warm", messages=[dict(role="user", content="Return just the word READY.")], max_tokens=32
@@ -78,13 +125,13 @@ def main():
         r = bench.ask(url, model, warm, args.backend)
         print("warm-up (excluded)", round(r["seconds"], 3), "seconds")
     start = time.perf_counter()
-    bench.run(tasks, name, args.backend, url, model, s == "think", args.workers)
+    bench.run(tasks, name, args.backend, url, model, s.startswith("think"), args.workers)
     ref = OUT / ("reference.grades.jsonl" if s == "full" else "reference-" + s + ".grades.jsonl")
     if s in ("full", "quick", "smoke", "zero"):
         ref = Path("fixtures/reference.jsonl")
     elif s == "local" and path.read_bytes() == Path("fixtures/local.jsonl").read_bytes():
         ref = Path("fixtures/reference-local.jsonl")
-    elif s in ("think", "local"):
+    elif s.startswith("think") or s == "local":
         if s == "local":
             ref = OUT / (
                 "reference-local-" + hashlib.sha256(path.read_bytes()).hexdigest()[:16] + ".grades.jsonl"

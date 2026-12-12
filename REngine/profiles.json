@@ -19,5 +19,26 @@
     "model": "rosetta-inkling2-mini-q5-k-m-dflash",
     "engine": "llama.cpp · DFlash2",
     "start": "dflash"
+  },
+  "rosetta-fast": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-seppia-native-seal2-d7",
+    "engine": "Seppia · Inkling DFlash2",
+    "start": "seppia"
+  },
+  "rosetta-65k": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-inkling2-mini-q5-k-m-long",
+    "engine": "llama.cpp · DFlash2 · 80K",
+    "start": "long"
+  },
+  "rosetta-seppia-65k": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-seppia-native-seal2-d7-c98304",
+    "engine": "Seppia · контекст 98K",
+    "start": "deep"
   }
 }

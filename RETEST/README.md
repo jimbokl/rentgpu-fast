@@ -29,6 +29,14 @@ cd ..\REngine
 .\start.cmd compare qwen-daily new-quick
 ```
 
+Для сравнения сразу по нескольким наборам укажите `--suite daily` или `--suite series`. Достаточно пути к основным метрикам. Для `daily` тест сам найдёт соседние файлы `qwen-daily`, `qwen-purpose` и `qwen-speed`. Повторный запуск с тем же именем продолжит каждый из тестов. Подробные ответы остаются локально.
+
+```powershell
+python retest.py generic --url http://127.0.0.1:8080/v1 --model my-model --name trial --suite daily --against reports/3090/qwen.metrics.jsonl
+python matrix.py qwen-daily ros-stock ros-dflash trial-daily --name shortlist
+python retest.py generic --url http://127.0.0.1:8080/v1 --model my-model --name trial-full --suite series --against reports/3090/qwen.metrics.jsonl
+```
+
 ## Установка
 
 Используйте весь репозиторий. Промпты общих задач берутся из соседней [папки benchmarks](../benchmarks). В Windows нужны Python 3.10+ и WSL2. Linux может выполнить весь цикл самостоятельно. Для проверки C используйте Ubuntu 24.04, Python 3.12 и отдельную среду. Команды ниже рассчитаны на новую среду. Для существующей задайте путь к её интерпретатору в `RETEST_PYTHON`.
@@ -61,6 +69,8 @@ python -X utf8 -m unittest -v
 
 | `--suite` | Объём | Что проверяем |
 |---|---:|---|
+| `daily` | 75 | `quick`, `purpose`, `speed` по очереди |
+| `series` | 474 + повторы | `full`, `local`, `local-repair`, `purpose`, `speed`, `context`. Первый ответ для правок берётся из `local` |
 | `smoke` | 6 | Сервер, поток, шаблон, компиляция и сопоставление результатов |
 | `quick` | 30 | Начало перемешанного полного набора. Ежедневный отбор кандидатов |
 | `full` | 382 + 3 | Восстановление C и отдельно три точные правки TypeScript из репозитория |
@@ -69,6 +79,8 @@ python -X utf8 -m unittest -v
 | `local-repair` | до 3 попыток на сборку | Повторные правки по отдельным пробам. Для переиспользования первого ответа передайте то же `--name`, что у `local`. Итог получает суффикс `-repair` |
 | `purpose` | 36 | Выбор назначения функции из 24 перемешанных вариантов по ассемблеру и псевдокоду |
 | `think` | 24 | Начало полного набора, общий лимит 4096 токенов, настройки рассуждений для Qwen и Inkling |
+| `think65-smoke` | 6 | Пилот большего бюджета на первых шести заданиях |
+| `think65` | 24 | Те же задачи с бюджетом 65 000 токенов рассуждений и общим пределом 66 536 |
 | `speed` | 9 | Три исходных промпта по три раза с лимитом 512, без оценки содержания |
 | `context` | 6 + 2 | Поиск метки в 64, 256, 512 строках и точная правка большого фрагмента |
 | `replay` | 3 | Отдельный повтор правок TypeScript |
@@ -111,3 +123,40 @@ powershell -NoProfile -ExecutionPolicy Bypass -File serve.ps1 stop-rosetta
 Загрузка весов 19,91 ГБ поддерживает продолжение по частям. Архивы [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171), модель и дополнительный [черновик DFlash2](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF) проверяются перед использованием. Рабочие файлы хранятся в `cache/` и не попадают в Git.
 
 `serve.ps1` рассчитан на конкретный профиль Windows и WSL. Сервер Rosetta слушает 127.0.0.1 на порту 8199. Если на порту 8098 работает локальный Qwen S4, переключатель проверяет модель, процесс и очередь, затем освобождает карту. Вернуть рабочий профиль можно командой `powershell -NoProfile -ExecutionPolicy Bypass -File serve.ps1 qwen`. Нужен прежний скрипт запуска `/opt/astra-3090/runtime/start-s4.sh`. На другой конфигурации используйте собственный сервер и `--url` с `--model`.
+
+## Настройки скорости и размышления
+
+```powershell
+# Из RETEST, при уже установленных stage.py весах, черновике и сервере
+..\REngine\start.cmd switch rosetta-draft
+python retest.py rosetta --suite quick --name ros-fast-01 --against reports/3090/qwen-daily.metrics.jsonl
+..\REngine\start.cmd switch rosetta-65k
+python retest.py rosetta --suite think65-smoke --name ros-long-01
+..\REngine\start.cmd switch qwen
+```
+
+В профиле `rosetta-draft` применяется DFlash2 с семью предложенными токенами, микропакет 512 и предварительное открытие текстового канала Inkling при отключённых рассуждениях. Это меняет поведение модели, поэтому сравнивайте и скорость, и долю верных решений. Одной настройки `reasoning_effort=0.0` в обычном шаблоне оказалось недостаточно. Профиль `rosetta-65k` включает Q8 для KV и окно 81 920. Размышление запрашивается только для тестов `think*`. Установлены бюджет 65 000 и общий потолок 66 536. Движок может потратить весь потолок до начала ответа. В автоматической оценке пустой ответ остаётся ошибкой. Для Qwen выбрано ровно 65 000, поскольку S4 обрабатывает 65 536 как служебное значение.
+
+Начните с шести задач. В [протоколе измерений](reports/3090/README.md) есть время, фактическое количество токенов и сравнение с прямой генерацией.
+
+## Экспериментальная сборка Seppia для RTX 3090
+
+Используется [Seppia b4a6fc9](https://github.com/sfumato-ai/seppia/tree/b4a6fc94446e5b1cf1b6dcd05af448844f785618). Локальные патчи добавляют чтение Q5_1 в 12 тензорах, переводят названия и раскладку тензоров Inkling из варианта llama.cpp, исправляют сборку с MSVC. Исходный GGUF остаётся без изменений. Файлы Qwen и его движок не заменяются. Этот путь отделён от проверенного запуска через llama.cpp. Проверка распаковки Q5_1 на CPU сама по себе не подтверждает качество вывода модели.
+
+Для Windows нужны Visual Studio с C++, CMake и Ninja, CUDA Toolkit 12.8 и установленный Git. Для варианта WSL нужны CUDA Toolkit 12.8, CMake, Ninja, g++, Git, curl и права записи в отдельный каталог `/opt/retest-engine`. Команды выполняются по отдельности. Для обычного профиля Rosetta сборку можно пропустить.
+
+```powershell
+# Windows
+python stage.py native
+.\build-native.cmd
+```
+
+```bash
+# Ubuntu в WSL
+bash engine.sh build
+bash engine.sh draft
+bash engine.sh stage
+bash engine.sh preflight
+```
+
+Для WSL `stage` держит дополнительную проверенную копию GGUF на ext4. Предусмотрите ещё около 20 ГБ. На машине с нестабильным доступом WSL к CUDA проверьте работоспособность перед переключением. Скрипт запуска делает до пяти попыток только при немедленной ошибке инициализации `cudaErrorDevicesUnavailable`.
