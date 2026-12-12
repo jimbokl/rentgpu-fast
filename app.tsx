@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
-import { agentLimitSchema, agentLimits, contextWindows, engineLabels, engineSchema, longStrataContext, maxGenerationOutput, seppiaDflashProfile, supportsContext, withContext, type AgentLimit, type EngineProfile } from "./generation";
+import { adaptiveEnabled, maxReasoningBudget, reasoningEffortSchema, rosettaProfile, agentLimitSchema, agentLimits, contextWindows, engineLabels, engineSchema, longStrataContext, maxGenerationOutput, seppiaDflashProfile, supportsContext, withContext, type AgentLimit, type EngineProfile } from "./generation";
 import { gpuModelSchema, gpuProfiles, supportsGpu, type GpuModel } from "./teraferma";
 import { defaultUsdRub, providerProfiles, providerSchema, rentalPlanSchema, type RentalProviderId } from "./rental-provider";
 import { pendingCommand } from "./thread-activity";
@@ -135,6 +135,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   }, []);
   const engine = status?.engine ?? status?.selectedEngine ?? "strata";
   const fixedProfile = engine === seppiaDflashProfile;
+  const rosetta = engine === rosettaProfile;
   const options = status && (draft && (status.phase === "off" || status.phase === "ready")
     ? withContext(draft, status.generation.context) : status.generation);
   const plan = draftPlan ?? status?.plan;
@@ -172,7 +173,11 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       if (action === "set_engine") {
         clearQuotes();
         const selected = engineSchema.safeParse(value);
-        if (selected.success) setStatus(await rpc.call("set_engine", selected.data));
+        if (selected.success) {
+          const next = await rpc.call("set_engine", selected.data);
+          if (next.selectedEngine === selected.data) setDraft(null);
+          setStatus(next);
+        }
         return;
       }
       if (action === "set_context") {
@@ -297,16 +302,19 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
           </option>)}
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
-      <label className="rentgpu-field">Профиль
+      <label className="rentgpu-field">Модель и профиль
         <span className="rentgpu-select"><select className={control} value={engine} disabled={status.phase !== "off" || Boolean(busy)} onChange={event => {
           const selected = engineSchema.safeParse(event.target.value);
           if (selected.success) void act("set_engine", selected.data);
         }}>
           {engineSchema.options.map(profile => <option key={profile} value={profile} disabled={profile === "strata" && !status.canUseStrata}>
-            {engineLabels[profile]}
+            {profile === rosettaProfile ? "" : "Qwen4 · "}{engineLabels[profile]}
           </option>)}
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>
+      {rosetta && <p className="text-sm text-muted-foreground">
+        Pi → rentgpu-rosetta · 32К · до 8 192 токенов на ответ. Вставьте текст функции из Ghidra в новый чат. Инструменты отключены.
+      </p>}
       {(status.phase === "off" || status.selectedEngine === seppiaDflashProfile) && <div className="rentgpu-hardware">
       {status.phase === "off" && <label className="rentgpu-field">Видеокарта
         <span className="rentgpu-select"><select className={control} value={status.gpuModel} disabled={Boolean(busy)} onChange={event => {
@@ -321,7 +329,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </select><Icon name="ChevronDown" aria-hidden="true" /></span>
       </label>}
       <label className="rentgpu-field">{status.phase === "off" ? "Контекстное окно" : "Контекст следующего запуска"}
-        <span className="rentgpu-select"><select className={control} value={status.nextContext} disabled={Boolean(busy)} onChange={event => {
+        <span className="rentgpu-select"><select className={control} value={status.nextContext} disabled={rosetta || Boolean(busy)} onChange={event => {
           const context = contextWindows.find(limit => String(limit) === event.target.value);
           if (context !== undefined && context !== status.nextContext) void act("set_context", context);
         }}>
@@ -334,7 +342,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       </label>
       </div>}
       <label className="rentgpu-field">Параллельные запросы агентов
-        <span className="rentgpu-select"><select className={control} value={status.agentLimit} disabled={Boolean(busy)} onChange={event => {
+        <span className="rentgpu-select"><select className={control} value={status.agentLimit} disabled={rosetta || Boolean(busy)} onChange={event => {
           const limit = agentLimitSchema.safeParse(Number(event.target.value));
           if (limit.success && limit.data !== status.agentLimit) void act("set_agent_limit", limit.data);
         }}>
@@ -407,19 +415,40 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       <button className={button} disabled={Boolean(busy) || !secret.trim()}>{busy === "configure" ? "Проверяем токен…" : "Подключить токен"}</button>
     </form>}
     {(error || panelMessage) && <p role="status" className="mb-4 text-sm">{error || panelMessage}</p>}
-    {(status?.phase === "off" || status?.phase === "ready") && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
+    {!rosetta && (status?.phase === "off" || status?.phase === "ready") && options && <details className="mb-4 rounded-md border border-border p-3 text-sm">
       <summary className="cursor-pointer font-medium">Настройки модели</summary>
       <form className="mt-3" onSubmit={event => { event.preventDefault(); void act("generation"); }}>
         <div className="grid grid-cols-2 gap-3">
           {fixedProfile && <label className="col-span-2">
-            <input type="checkbox" checked={options.adaptive !== false} disabled={Boolean(busy)}
+            <input type="checkbox" checked={adaptiveEnabled(options)} disabled={Boolean(busy)}
               onChange={event => setDraft({ ...options, adaptive: event.target.checked })} />
             {" "}Astra S4 · точечные правки и адаптивное мышление
-            <span className="block text-muted-foreground">До 3 072 токенов на рассуждение, при конкурирующих запросах до 1 024. Для сложной задачи напишите xhigh.</span>
+            <span className="block text-muted-foreground">{adaptiveEnabled(options) ? "До 3 072 токенов, при конкуренции до 1 024, xhigh до 8 192. Ручные настройки сохранены." : "Ручной режим. Кэш Astra S4 остаётся включён."}</span>
           </label>}
           <label>Размышление и ответ, токенов
             <input className={control} type="number" min="128" max={Math.min(maxGenerationOutput, options.context - 1)} step="1" value={options.maxOutput} required disabled={Boolean(busy)} onChange={event => setDraft({ ...options, maxOutput: Number(event.target.value) })} />
           </label>
+          {engine !== "strata" && (!fixedProfile || !adaptiveEnabled(options)) && <label>Уровень размышления
+            <select className={control} value={options.reasoningEffort ?? "auto"} disabled={Boolean(busy)} onChange={event => {
+              const effort = reasoningEffortSchema.safeParse(event.target.value);
+              setDraft({ ...options, reasoningEffort: effort.data });
+            }}>
+              <option value="auto">Авто</option>
+              <option value="off">Выключен</option>
+              <option value="low">Низкий</option>
+              <option value="high">Высокий</option>
+              <option value="xhigh">Максимальный</option>
+            </select>
+          </label>}
+          {fixedProfile && !adaptiveEnabled(options) &&
+            <label>Бюджет размышления, токенов
+              <input className={control} type="number" min="1" max={maxReasoningBudget} step="1"
+                placeholder="Авто" value={options.reasoningBudget ?? ""} disabled={Boolean(busy) || options.reasoningEffort === "off"}
+                onChange={event => {
+                  setDraft({ ...options, reasoningBudget: event.target.value === "" ? undefined : Number(event.target.value) });
+                  clearQuotes();
+                }} />
+            </label>}
           {status.phase === "off" && <><label>Температура по умолчанию
             <input className={control} type="number" min="0" max="2" step="any" value={options.temperature ?? ""} placeholder="Авто" disabled={Boolean(busy)} onChange={event => setDraft({ ...options, temperature: event.target.value === "" ? null : Number(event.target.value) })} />
           </label>
@@ -444,7 +473,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
     </p>}
     {status?.ready && status.metrics && <dl className="mb-4 grid grid-cols-2 gap-3 text-sm">
       <div><dt className="text-muted-foreground">Последний ответ</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.decode_tok_s)} ток/с</dd></div>
-      <div><dt className="text-muted-foreground">Первый токен на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.ttft_s)} с</dd></div>
+      {status.metrics.ttft_s != null && <div><dt className="text-muted-foreground">{rosetta ? "Первый токен на Mac с очередью" : "Первый токен на сервере"}</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.ttft_s)} с</dd></div>}
       {status.metrics.prefill_s != null && <div><dt className="text-muted-foreground">Префилл на сервере</dt><dd className="font-mono tabular-nums">{money.format(status.metrics.prefill_s)} с</dd></div>}
       {status.metrics.reused_tokens != null && status.metrics.prompt_tokens != null && status.metrics.reused_tokens <= status.metrics.prompt_tokens && <div>
         <dt className="text-muted-foreground">Токены из KV-кэша</dt>

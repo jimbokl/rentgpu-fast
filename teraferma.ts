@@ -11,7 +11,7 @@ export const gpuProfiles = {
   "rtx-5090": { label: "RTX 5090", vram: 32, hourlyCap: 110 },
 } as const;
 export function supportsGpu(engine: EngineProfile, gpu: GpuModel) {
-  return engine === "strata" || gpu === defaultGpu || (engine === "seppia-dflash2" && gpu === "rtx-3090");
+  return engine === "rosetta" || engine === "strata" || gpu === defaultGpu || (engine === "seppia-dflash2" && gpu === "rtx-3090");
 }
 export const template = "pytorch";
 export const diskGb = 80;

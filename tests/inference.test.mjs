@@ -275,3 +275,39 @@ test("parses split UTF-8 SSE events and tracks GPU energy only between observed 
   assert.equal(readGpu("unexpected output", null, 11000), null);
   assert.equal(generationSchema.safeParse({ context: 32768, maxOutput: 32768, temperature: null, dflash: true }).success, false);
 });
+
+test("Rosetta isolates the Pi route and sends only the text profile to llama.cpp", async t => {
+  const { rosettaGeneration, rosettaModelId } = await import("../generation.ts");
+  const received = [];
+  const upstream = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    received.push([req.url, JSON.parse(raw)]);
+    res.end(JSON.stringify({ usage: { prompt_tokens: 44, completion_tokens: 31 },
+      timings: { predicted_n: 31, predicted_per_second: 121.38, prompt_ms: 145, cache_n: 11 } }));
+  });
+  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+  const proxy = modelProxy(0, upstream.address().port);
+  t.after(() => { proxy.close(); upstream.closeAllConnections(); upstream.close(); });
+  const base = `http://127.0.0.1:${await proxy.listen()}`;
+  const send = async prefix => fetch(base + prefix + "/v1/chat/completions", { method: "POST",
+    body: JSON.stringify({ model: rosettaModelId, messages: [{ role: "user", content: "max(1,2)" }],
+      tools: [{ type: "function", function: { name: "edit" } }], thinking_budget_tokens: 65536, max_tokens: 98304 }) });
+  proxy.allow(true, "seppia-dflash2");
+  assert.equal((await send("/rosetta")).status, 409);
+  proxy.setGeneration(rosettaGeneration);
+  proxy.allow(true, "rosetta");
+  assert.equal((await send("")).status, 409);
+  assert.equal((await send("/seppia-dflash2")).status, 409);
+  assert.equal((await fetch(base + "/rosetta/props")).status, 404);
+  await (await send("/rosetta")).text();
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0], ["/v1/chat/completions", {
+    model: rosettaModelId, messages: [{ role: "user", content: "max(1,2)" }], temperature: 0,
+    max_tokens: 8192, chat_template_kwargs: { reasoning_effort: 0.95 },
+  }]);
+  assert.equal(proxy.inference().outputTokens, 31);
+  assert.deepEqual(proxy.llamaMetrics(), { ttft_s: undefined, decode_tok_s: 121.38, prefill_s: 0.145, generated_tokens: 31, prompt_tokens: 44, reused_tokens: 11 });
+  proxy.setInference(emptyInference);
+  assert.equal(proxy.llamaMetrics(), null);
+});

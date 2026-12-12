@@ -17,7 +17,7 @@ mock.module("node:timers/promises", { namedExports: { setTimeout: (_ms, _value, 
 }) } });
 mock.module(new URL("../model-proxy.ts", import.meta.url), {
   namedExports: { modelPort: 18098, tunnelPort: 18198, modelProxy: () => ({
-    listen: async () => {}, close() {}, allow(value) { state.accepting = value; }, setUnavailable() {},
+    llamaMetrics: () => null, listen: async () => {}, close() {}, allow(value) { state.accepting = value; }, setUnavailable() {},
     setAgentLimit(value) { state.agentLimit = value; },
     setGeneration(value) { state.generation = value; }, setInference(value) { state.inference = value; }, inference() { return state.inference; },
     arm() { state.lastActivity ??= Date.now(); }, reset() { state.lastActivity = null; },
@@ -55,6 +55,11 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
     if (url.host === "127.0.0.1:18198") {
+      if (state.rosetta) {
+        if (url.pathname === "/health") return Response.json({ status: "ok" });
+        if (url.pathname === "/props") return Response.json({ default_generation_settings: { n_ctx: state.healthContext } });
+        if (url.pathname === "/v1/models") return Response.json({ data: [{ id: state.rosetta }] });
+      }
       if (url.pathname === "/health") return Response.json({ loaded: true, max_context: state.healthContext, model: "qwen4-35b-a3b-abliterated-q3-strata-1m" });
       if (url.pathname === "/v1/stats") return Response.json({ drafter: { kind: state.drafter } });
       assert.equal(url.pathname, "/metrics");
@@ -867,4 +872,45 @@ test("recovers after unhealthy engine and stops only after idle time with no act
   await tick(600_001);
   assert.deepEqual(state.releases, [{ id: 33, save: false }]);
   assert.equal(actions.status().phase, "stopping");
+});
+
+test("Rosetta has a separate launch, download estimate, readiness and generation defaults", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_engine("seppia-dflash2");
+  const saved = { ...actions.status().generation, maxOutput: 98304, reasoningBudget: 65536, reasoningEffort: "xhigh" };
+  await actions.generation(saved);
+  const original = memory.get("generation-options");
+  const ros = await actions.set_engine("rosetta");
+  assert.equal(ros.agentLimit, 1);
+  assert.deepEqual(ros.generation, { context: 32768, maxOutput: 8192, temperature: 0, dflash: false });
+  assert.equal((await actions.preflight(null)).offer.downloadGb, 20.731851794);
+  await actions.set_context(409600);
+  await actions.generation(saved);
+  await actions.set_agent_limit(2);
+  assert.deepEqual(memory.get("generation-options"), original);
+  const restored = await actions.set_engine("seppia-dflash2");
+  assert.deepEqual(restored.generation, saved);
+  assert.equal(restored.agentLimit, 3);
+  await actions.set_engine("rosetta");
+  state.setupStage = "missing";
+  await actions.start(null);
+  await tick();
+  assert.ok(state.commands.some(c => c[0] === "/usr/bin/scp" && c.at(-1).endsWith(":/workspace/rosetta-q5-b13171/")));
+  state.setupStage = "preparing 9953218128";
+  await tick(20_001);
+  assert.equal(actions.status().download, 0.5);
+  state.setupStage = "ready";
+  state.rosetta = "wrong-model";
+  await tick(20_001);
+  assert.ok(state.commands.some(c => c.at(-1) === "bash /workspace/rosetta-q5-b13171/start-cloud.sh 8098 32768 off"));
+  await tick();
+  assert.equal(actions.status().ready, false);
+  state.rosetta = "rosetta-inkling2-mini-q5-k-m";
+  await tick();
+  assert.equal(actions.status().ready, false);
+  state.healthContext = 32768;
+  await tick();
+  assert.equal(actions.status().ready, true);
+  await tick(601_000);
+  assert.deepEqual(state.releases, [{ id: 33, save: false }]);
 });

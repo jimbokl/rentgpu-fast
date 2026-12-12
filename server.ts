@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
-import { agentLimitSchema, contextWindows, defaultAgentLimit, defaultGeneration, engineSchema, generationSchema, profileGeneration, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
+import { agentLimitSchema, contextWindows, defaultAgentLimit, defaultGeneration, engineSchema, generationSchema, profileGeneration, rosettaModelId, rosettaProfile, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySchema, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
@@ -24,7 +24,12 @@ const freehandDir = `${assets}/rentgpu-fast/freehand`;
 const opencodeDir = `${assets}/rentgpu-fast/opencode`;
 const modelId = "qwen4-35b-a3b-abliterated-q3-strata-1m";
 const seppiaFiles = ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "range-download.py", "shard-sizes.txt", "shared-weights.sh"];
+const rosettaWeights = 19_906_436_256;
+const weightSize = (engine: EngineProfile) => engine === rosettaProfile ? rosettaWeights : weightsBytes;
+const downloadSize = (engine: EngineProfile, model: Generation) => (weightSize(engine) +
+  (engine === rosettaProfile ? 231_041_958 + 594_373_580 : model.dflash ? draftBytes : 0)) / 1e9;
 const engineFiles = {
+  rosetta: { local: `${assets}/rentgpu-fast/rosetta`, remote: "/workspace/rosetta-q5-b13171", files: ["prepare-cloud.sh", "setup-cloud.sh", "start-cloud.sh", "range-download.py", "runtime-compat.sh", "runtime.sh"] },
   strata: { local: `${assets}/rentgpu-fast/strata`, remote: "/workspace/qwen4-strata", files: ["setup-cloud.sh", "prepare-cloud.sh", "start-cloud.sh", "profile.json", "shared-weights.sh"] },
   seppia: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia", files: [...seppiaFiles, "runtime.sha256"] },
   [seppiaDflashProfile]: { local: `${assets}/rentgpu-fast/cloud`, remote: "/workspace/qwen4-seppia-dflash2", files: [...seppiaFiles, "runtime-context.sha256", "runtime-sm86.sha256", "runtime-compat.sh", "SEPPIA-LICENSE", "SEPPIA-THIRD-PARTY-NOTICES.txt"] },
@@ -59,10 +64,10 @@ function inspectSetup(remoteDir: string, drafting: Drafting, engine: EngineProfi
 cd ${remoteDir}
 if test -f serve.failed; then printf serve-failed
 elif test -f setup.failed; then printf failed
-elif test -f .ready${engine === seppiaDflashProfile ? " && grep -qx astra-s4 .ready" : drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
+elif test -f .ready${engine === rosettaProfile ? " && grep -qx rosetta-b13171 .ready" : engine === seppiaDflashProfile ? " && grep -qx astra-s4 .ready" : drafting === "dflash2" ? " && ! grep -qx off .ready" : ""}; then printf ready
 elif test -s setup.pid && kill -0 "$(cat setup.pid)" 2>/dev/null; then
     printf 'preparing '
-    find -L model/UD-Q3_K_XL -maxdepth 1 -type f -name '*.gguf*' -printf '${sparse ? "%b" : "%s"}\\n' 2>/dev/null | awk '{sum += $1 * ${sparse ? 512 : 1}} END {printf "%.0f", sum}'
+    find -L ${engine === rosettaProfile ? "model" : "model/UD-Q3_K_XL"} -maxdepth 1 -type f -name '*.gguf*' -printf '${sparse ? "%b" : "%s"}\\n' 2>/dev/null | awk '{sum += $1 * ${sparse ? 512 : 1}} END {printf "%.0f", sum}'
 else printf missing; fi`;
 }
 const beginSetup = (remoteDir: string, drafting: Drafting, engine: EngineProfile) => `cd ${remoteDir}
@@ -108,7 +113,7 @@ const preflightSchema = z.object({
 });
 const engineCounter = z.number().int().nonnegative();
 const metricsSchema = z.object({
-  decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative(), generated_tokens: engineCounter,
+  decode_tok_s: z.number().nonnegative(), ttft_s: z.number().nonnegative().optional(), generated_tokens: engineCounter,
   prefill_s: z.number().nonnegative().optional(), prompt_tokens: engineCounter.optional(), reused_tokens: engineCounter.optional(),
 });
 const strataRequestSchema = z.object({
@@ -181,13 +186,19 @@ const closeTunnel = (endpoint: SshEndpoint, path = socket) => run("/usr/bin/ssh"
 const tunnelIsRunning = (endpoint: SshEndpoint, signal: AbortSignal) =>
   run("/usr/bin/ssh", [...sshArgs(endpoint.port), "-S", socket, "-O", "check", sshHost(endpoint)], { timeout: 3500, signal }).then(() => true, () => false);
 
-async function ready(context: number, signal: AbortSignal, requireDflash: boolean) {
+async function ready(context: number, signal: AbortSignal, requireDflash: boolean, engine?: EngineProfile) {
   try {
     const fetchStatus = (path: string) => fetch(`http://127.0.0.1:${tunnelPort}${path}`, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(healthTimeout)]),
     });
     const response = await fetchStatus("/health");
     const health = await response.json();
+    if (engine === rosettaProfile) {
+      if (!response.ok || health.status !== "ok") return false;
+      const [models, props] = await Promise.all([fetchStatus("/v1/models"), fetchStatus("/props")]);
+      return models.ok && props.ok && (await models.json()).data?.some((model: { id: string }) => model.id === rosettaModelId) === true &&
+        (await props.json()).default_generation_settings?.n_ctx === context;
+    }
     if (!response.ok || health.loaded !== true || health.max_context !== context || health.model !== modelId) return false;
     if (!requireDflash) return true;
     const stats = await fetchStatus("/v1/stats");
@@ -352,7 +363,7 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.set("managed-rental", value);
     if (!rental && value) unchangedBalancePolls = 0;
     rental = value;
-    proxy.setUnavailable(value?.stopping || value?.cancelPending ? "Сервер Qwen4 останавливается." : value?.verified ? "BB восстанавливает SSH-туннель к Qwen4." : value ? "Qwen4 готовится. Статус запуска виден в панели RentGPU Fast." : "Qwen4 выключена. Запустите сервер в панели RentGPU Fast.");
+    proxy.setUnavailable(value?.stopping || value?.cancelPending ? "Сервер останавливается." : value?.verified ? "BB восстанавливает SSH-туннель к модели." : value ? "Модель готовится. Статус запуска виден в панели RentGPU Fast." : "Модель выключена. Запустите сервер в панели RentGPU Fast.");
   };
   const speak = (text: string) => { void run("/usr/bin/say", [text], { timeout: 12000 }).catch(() => undefined); };
   function updatePower(enabled: boolean) {
@@ -428,7 +439,7 @@ export default async function plugin(bb: BbPluginApi) {
     && (rental.id || rental.provider === "vast"));
   const syncPi = (value: Generation, engine: EngineProfile) => run("/usr/bin/python3", [
     piConfig, "--context", String(value.context), "--max-tokens", String(value.maxOutput),
-    ...(engine === seppiaDflashProfile ? ["--profile", engine] : []),
+    ...(engine === seppiaDflashProfile || engine === rosettaProfile ? ["--profile", engine] : []),
   ], { timeout: 5000 });
 
   async function persistMeter(id: number) {
@@ -490,19 +501,20 @@ export default async function plugin(bb: BbPluginApi) {
     const { currency, dashboard, tokenSettings } = profile();
     const rubles = currency === "RUB";
     const balanceAmount = invalidToken ? null : balance?.amount ?? null;
-    const bytesPerSecond = download && download.bytes < weightsBytes && Date.now() - download.progressAt < downloadStallAfter
+    const totalBytes = weightSize(rental?.engine ?? selectedEngine);
+    const bytesPerSecond = download && download.bytes < totalBytes && Date.now() - download.progressAt < downloadStallAfter
       ? download.bytesPerSecond : null;
     return {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
-      engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics,
+      engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics: rental?.engine === rosettaProfile ? proxy.llamaMetrics() : metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
-      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context, agentLimit,
+      generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context, agentLimit: (rental?.engine ?? selectedEngine) === rosettaProfile ? 1 : agentLimit,
       inference: proxy.inference(), requestActivity: activity, gpu: gpuMetrics,
       phase: rental?.stopping || rental?.cancelPending ? "stopping" : !rental ? "off" : rental.benchmark ? "benchmark" : isReady ? "ready" : rental.verified ? "reconnecting" : instance?.status !== "running" ? "starting" : instance.workspace_ready === false ? "restoring" : "loading",
       canStop: canStop(), saving: Boolean(rental?.stopping && rental.verified && !rental.rebuild),
-      download: download ? download.bytes / weightsBytes : null,
+      download: download ? download.bytes / totalBytes : null,
       downloadMbps: bytesPerSecond == null ? null : bytesPerSecond * 8 / 1e6,
-      downloadEtaSeconds: bytesPerSecond == null || !download ? null : Math.ceil((weightsBytes - download.bytes) / bytesPerSecond),
+      downloadEtaSeconds: bytesPerSecond == null || !download ? null : Math.ceil((totalBytes - download.bytes) / bytesPerSecond),
       serverId: rental?.id ?? displayedInstance?.id ?? null,
       hourlyRub: rubles ? displayedInstance?.hourly ?? null : null, costRub: rubles ? displayedInstance?.cost ?? null : null,
       trafficRub: rubles ? displayedInstance?.traffic ?? null : null, balanceRub: rubles ? balanceAmount : null,
@@ -535,6 +547,7 @@ export default async function plugin(bb: BbPluginApi) {
     const config = engineFiles[engine];
     const model = rental?.generation ?? defaultGeneration;
     const drafting = model.dflash ? "dflash2" : "off";
+    const totalBytes = weightSize(engine);
     const launchArgs = `${engine === "strata" ? "" : "8098 "}${model.context} ${drafting}`;
     connection = controller;
     const signal = AbortSignal.any([controller.signal, abort.signal]);
@@ -563,13 +576,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (stage !== "ready" && !retryStrata) {
             if (!signal.aborted) {
-              const bytes = /^\d+$/.test(received ?? "") ? Math.min(Number(received), weightsBytes) : 0;
+              const bytes = /^\d+$/.test(received ?? "") ? Math.min(Number(received), totalBytes) : 0;
               if (stage === "preparing") trackDownload(bytes);
               else download = null;
-              if (stage === "failed") setupFailure = "Qwen завершила подготовку с ошибкой. Аренда останавливается.";
-              else if (stage === "serve-failed") setupFailure = "Движок Qwen завершился с ошибкой. Аренда останавливается.";
-              else if (bytes >= weightsBytes) setupMessage = "Основные веса скачаны. Движок завершает подготовку.";
-              else if (bytes > 0) setupMessage = `Основные веса: ${gigabytes.format(bytes / 1e9)} из ${gigabytes.format(weightsBytes / 1e9)} ГБ.`;
+              if (stage === "failed") setupFailure = "Модель завершила подготовку с ошибкой. Аренда останавливается.";
+              else if (stage === "serve-failed") setupFailure = `Движок ${engine === rosettaProfile ? "Rosetta" : "Qwen"} завершился с ошибкой. Аренда останавливается.`;
+              else if (bytes >= totalBytes) setupMessage = "Основные веса скачаны. Движок завершает подготовку.";
+              else if (bytes > 0) setupMessage = `Основные веса: ${gigabytes.format(bytes / 1e9)} из ${gigabytes.format(totalBytes / 1e9)} ГБ.`;
               else setupMessage = "Загружаем файлы модели.";
             }
             return;
@@ -583,7 +596,7 @@ export default async function plugin(bb: BbPluginApi) {
           tunnelEndpoint = endpoint;
         }
       } catch {
-        if (!signal.aborted) message = rental?.verified ? "BB повторит проверку соединения с Qwen4." : "Не удалось запустить Qwen или подключить SSH. BB повторит подключение.";
+        if (!signal.aborted) message = rental?.verified ? "BB повторит проверку соединения с Qwen4." : "Не удалось запустить модель или подключить SSH. BB повторит подключение.";
       }
     })().finally(() => { connecting = null; connection = null; });
   }
@@ -595,7 +608,7 @@ export default async function plugin(bb: BbPluginApi) {
       connect(endpoint, hostId, current.rebuild === true, true);
       return;
     }
-    if (await ready((current.generation ?? defaultGeneration).context, abort.signal, current.engine === seppiaDflashProfile && !isReady)) {
+    if (await ready((current.generation ?? defaultGeneration).context, abort.signal, current.engine === seppiaDflashProfile && !isReady, current.engine)) {
       healthFailures = 0;
       if (!hasBeenReady) {
         if (!current.verified) await store({ ...current, verified: true, readyAt: Date.now() });
@@ -606,6 +619,7 @@ export default async function plugin(bb: BbPluginApi) {
       proxy.allow(true, current.engine ?? "strata");
       isReady = true;
       sampleGpu(hostId, endpoint);
+      if (current.engine === rosettaProfile) return;
       if (Date.now() - lastMetricsAt >= 8000) {
         lastMetricsAt = Date.now();
         const seppia = current.engine !== undefined && current.engine !== "strata";
@@ -641,7 +655,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (proxy.activity().active) return;
     isReady = false;
     proxy.allow(false);
-    proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
+    proxy.setUnavailable("BB восстанавливает SSH-туннель к модели.");
     if (!await tunnelIsRunning(endpoint, abort.signal)) {
       if (abort.signal.aborted) return;
       tunnelEndpoint = null;
@@ -828,7 +842,7 @@ export default async function plugin(bb: BbPluginApi) {
     const usdRub = currentPlan.usdRub ?? defaultUsdRub;
     const minMbps = options?.minMbps ?? defaultMinMbps;
     const model = generationFor(selectedEngine, { ...generation, dflash: options?.dflash ?? generation.dflash });
-    const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
+    const downloadGb = downloadSize(selectedEngine, model);
     const billedHours = (currentPlan.workMinutes + currentPlan.setupMinutes) / 60;
     const quotes = await Promise.all(providerSchema.options.map(async provider => {
       try {
@@ -863,7 +877,7 @@ export default async function plugin(bb: BbPluginApi) {
     const publicQuote = allowPublicQuote && (!token() || invalidToken);
     const client = publicQuote ? clientFor(providerId()) : api();
     const minMbps = options?.minMbps ?? defaultMinMbps;
-    const downloadGb = (weightsBytes + (model.dflash ? draftBytes : 0)) / 1e9;
+    const downloadGb = downloadSize(engine, model);
     const billedHours = (benchmark?.minutes ?? (plan.workMinutes + plan.setupMinutes)) / 60;
     const [existing, catalog, account, sshKeySet] = await Promise.all([
       publicQuote ? [] : client.list(),
@@ -954,6 +968,7 @@ export default async function plugin(bb: BbPluginApi) {
     return readStatus();
   });
   async function saveGeneration(value: Generation) {
+    if ((rental?.engine ?? selectedEngine) === rosettaProfile) throw new Error("У Rosetta фиксированные настройки. Параметры Qwen сохранены отдельно.");
     if (rental) {
       if (!rental.verified || rental.stopping || rental.cancelPending || rental.benchmark) {
         throw new Error("Лимит генерации можно изменить после готовности сервера.");
@@ -962,7 +977,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (value.context !== current.context || value.dflash !== current.dflash || value.temperature !== current.temperature) {
         throw new Error("Во время аренды можно изменить только лимит генерации. Остальные параметры доступны между арендами.");
       }
-      const next = withContext({ ...generation, maxOutput: value.maxOutput, adaptive: value.adaptive }, generation.context);
+      const next = withContext({ ...generation, maxOutput: value.maxOutput, adaptive: value.adaptive, reasoningEffort: value.reasoningEffort, reasoningBudget: value.reasoningBudget }, generation.context);
       await syncPi(value, rental.engine ?? selectedEngine);
       await store({ ...rental, generation: value });
       proxy.setGeneration(value);
@@ -1051,6 +1066,7 @@ export default async function plugin(bb: BbPluginApi) {
       message = null;
     }),
     set_agent_limit: limit => safely(async () => {
+      if ((rental?.engine ?? selectedEngine) === rosettaProfile) throw new Error("Rosetta обрабатывает запросы по одному.");
       await bb.storage.kv.set(agentLimitKey, limit);
       agentLimit = limit;
       proxy.setAgentLimit(limit);
@@ -1120,8 +1136,8 @@ export default async function plugin(bb: BbPluginApi) {
     async start(signal) {
       if (old.success) await closeTunnel({ ...legacyEndpoint, port: old.data.port }, oldSocket);
       await proxy.listen();
-      if (rental?.verified) proxy.setUnavailable("BB восстанавливает SSH-туннель к Qwen4.");
-      else if (rental) proxy.setUnavailable("Qwen4 готовится. Статус запуска виден в панели RentGPU Fast.");
+      if (rental?.verified) proxy.setUnavailable("BB восстанавливает SSH-туннель к модели.");
+      else if (rental) proxy.setUnavailable("Модель готовится. Статус запуска виден в панели RentGPU Fast.");
       listening = true;
       void refreshBalance();
       try {

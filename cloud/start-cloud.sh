@@ -66,11 +66,34 @@ nohup bash -c '
         fi
     }
     trap cleanup EXIT
+    # After an in-place test switch the previous listener may still be in TIME_WAIT.
+    # Wait once before allocating VRAM. Never stop another listener or restart in a loop.
+    port=$1
+    shift
+    if ! python3 - "$port" <<PYTHON
+import errno
+import socket
+import sys
+import time
+for attempt in range(36):
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", int(sys.argv[1])))
+        break
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE or attempt == 35:
+            raise
+        time.sleep(2)
+PYTHON
+    then
+        printf "Порт Seppia недоступен. См. logs/serve.log.\n" > serve.failed
+        exit 1
+    fi
     "$@" || {
         printf "Seppia завершилась с ошибкой. Подробности в logs/serve.log.\n" > serve.failed
         exit 1
     }
-' seppia-launch "$root/bin/seppia" serve "$model" \
+' seppia-launch "$((10#$port))" "$root/bin/seppia" serve "$model" \
     --host 127.0.0.1 --port "$((10#$port))" --ctx "$context" \
     --model-id qwen4-35b-a3b-abliterated-q3-strata-1m --no-vision --embed-host \
     "${drafter[@]}" --quant kv=seal2,draft=int8 \

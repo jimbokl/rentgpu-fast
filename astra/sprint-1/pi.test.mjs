@@ -154,7 +154,8 @@ test("Pi retries only the empty response, on the same input", async t => {
   assert.equal(r[1].max_completion_tokens ?? r[1].max_tokens,2048);
   assert.equal(r[1].enable_thinking,false);
   assert.equal(r[1].reasoning_effort,"none");
-  assert.equal(r[1].thinking_budget_tokens,budget);
+  if (budget != null) assert.equal(r[0].thinking_budget_tokens,budget);
+  assert.equal(r[1].thinking_budget_tokens,undefined);
 });
 
 test("Pi keeps observations out of the journal and preserves them once on recovery",async t=>{

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-tera-qwen-slot",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit && npm test && python3 -m unittest discover -s benchmarks",
@@ -12,7 +12,7 @@
   },
   "bb": {
     "name": "RentGPU Fast",
-    "description": "Выбор провайдера аренды и GPU, запуск Qwen4, SSH-туннель и контроль аренды из BB.",
+    "description": "Выбор провайдера аренды и GPU, запуск Qwen4 или Rosetta, SSH-туннель и контроль аренды из BB.",
     "branding": {
       "icon": "Timer"
     },

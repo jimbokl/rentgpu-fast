@@ -29,7 +29,8 @@ export function adaptChat(body: unknown, busy: boolean) {
 
   const deep = effort === "xhigh" || /(?:^|\s)xhigh(?:\s|$)/i.test(prompt);
   const failed = body.messages.slice(user + 1).some(m => m?.role === "tool" &&
-    (typeof m.content !== "string" || /error|failed|ambiguous|ошиб|не удалось/i.test(m.content)));
+    (m.isError === true || m.is_error === true || typeof m.content !== "string" ||
+      /error|failed|ambiguous|ошиб|не удалось|could not find the exact text in |found \d+ occurrences[\s\S]*text must be unique/i.test(m.content)));
   const fast = edit && !failed && !deep && effort == null && body.enable_thinking == null &&
     kwargs.enable_thinking == null && body.thinking_budget_tokens == null &&
     prompt.length < 700 && simpleEdit.test(prompt) && /\.[a-z0-9]{1,8}(?:\s|$|[.,:)'"])/i.test(prompt) && !complex.test(prompt);
@@ -37,7 +38,7 @@ export function adaptChat(body: unknown, busy: boolean) {
   result.reasoning_effort = fast ? "none" : effort ?? "xhigh";
   if (object(body.chat_template_kwargs)) result.chat_template_kwargs = { ...kwargs, enable_thinking: !fast };
   if (!fast) {
-    const limit = deep && body.thinking_budget_tokens !== 65536 ? 8192 : busy ? 1024 : 3072;
+    const limit = deep ? 8192 : busy ? 1024 : 3072;
     const requested = body.thinking_budget_tokens;
     if (requested == null || typeof requested === "number") {
       result.thinking_budget_tokens = Math.min(requested ?? limit, limit);

@@ -3,7 +3,11 @@ import { z } from "zod";
 
 const count = z.number().int().nonnegative();
 const tokenUsage = z.object({ prompt_tokens: count, completion_tokens: count.optional() });
-const responseUsage = z.object({ usage: tokenUsage.optional(), error: z.unknown().optional() });
+const llamaTimings = z.object({
+  predicted_n: count.positive(), predicted_per_second: z.number().nonnegative(),
+  prompt_ms: z.number().nonnegative(), cache_n: count.optional(),
+});
+const responseUsage = z.object({ usage: tokenUsage.optional(), error: z.unknown().optional(), timings: z.unknown().optional() });
 const chatDelta = z.object({
   content: z.string().nullish(), reasoning: z.string().nullish(), reasoning_content: z.string().nullish(),
   tool_calls: z.array(z.unknown()).nullish(), function_call: z.unknown().optional(),
@@ -34,6 +38,7 @@ export function usageReader(stream: boolean, onOutput?: () => void) {
   let skipped = false;
   let usage: Inference["lastUsage"] = null;
   let failed = false;
+  let timings: z.infer<typeof llamaTimings> | undefined;
 
   function readPayload(payload: string) {
     try {
@@ -47,6 +52,7 @@ export function usageReader(stream: boolean, onOutput?: () => void) {
       const parsed = responseUsage.safeParse(json);
       if (!parsed.success) return;
       if (parsed.data.error != null) failed = true;
+      if (parsed.data.timings) timings = llamaTimings.safeParse(parsed.data.timings).data;
       const value = parsed.data.usage;
       if (value) usage = { inputTokens: value.prompt_tokens, outputTokens: value.completion_tokens ?? 0 };
     } catch { /* Upstream can return non-JSON data and SSE control messages. */ }
@@ -85,7 +91,7 @@ export function usageReader(stream: boolean, onOutput?: () => void) {
       pending += decoder.end();
       if (stream) { consumeLine(pending); consumeLine(""); }
       else if (!skipped) readPayload(pending);
-      return { usage, failed };
+      return { usage, failed, ...(timings && { timings }) };
     },
   };
 }

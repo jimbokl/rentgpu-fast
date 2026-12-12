@@ -1,6 +1,6 @@
 import { createServer, request, type ClientRequest, type IncomingMessage } from "node:http";
 import { pipeline } from "node:stream";
-import { applyGeneration, defaultAgentLimit, defaultGeneration, seppiaDflashProfile, type AgentLimit, type EngineProfile, type Generation } from "./generation.ts";
+import { adaptiveEnabled, rosettaProfile, applyGeneration, defaultAgentLimit, defaultGeneration, seppiaDflashProfile, type AgentLimit, type EngineProfile, type Generation } from "./generation.ts";
 import { emptyInference, usageReader, type Inference } from "./inference.ts";
 import { recoverToolLoop } from "./tool-loop.ts";
 import { adaptChat } from "./adaptive.ts";
@@ -25,11 +25,13 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
   let activeProfile: EngineProfile = "strata";
   let generation = defaultGeneration;
   let totals: Inference = emptyInference;
+  let llamaMetrics: { decode_tok_s: number; generated_tokens: number; ttft_s?: number; prefill_s: number;
+    prompt_tokens?: number; reused_tokens?: number } | null = null;
   let epoch = 0;
-  let unavailable = "Qwen4 выключена. Запустите сервер в панели Терафермы в BB.";
+  let unavailable = "Модель выключена. Запустите сервер в панели RentGPU Fast.";
 
   function admitRequests() {
-    while (accepting && admitted < agentLimit) {
+    while (accepting && admitted < (activeProfile === rosettaProfile ? 1 : agentLimit)) {
       const next = queue.entries().next().value;
       if (!next) return;
       const [activity, resume] = next;
@@ -53,14 +55,26 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       return;
     }
     const url = incoming.url ?? "/";
+    const rosetta = url.startsWith("/rosetta/");
+    if (rosetta !== (activeProfile === rosettaProfile)) {
+      outgoing.writeHead(409, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({ error: { message: rosetta ? "Запустите профиль Rosetta в RentGPU Fast." : "Активна Rosetta. В Pi выберите rentgpu-rosetta." } }));
+      return;
+    }
     const seppia = url.startsWith(`${seppiaPrefix}/`);
     if (seppia && activeProfile !== seppiaDflashProfile) {
       outgoing.writeHead(409, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({ error: { message: "Запустите профиль Seppia · DFlash2 в RentGPU Fast." } }));
       return;
     }
-    const path = seppia ? url.slice(seppiaPrefix.length) : url;
+    const path = rosetta ? url.slice("/rosetta".length) : seppia ? url.slice(seppiaPrefix.length) : url;
     const route = path.split("?")[0];
+    if (rosetta && !(incoming.method === "GET" && route === "/v1/models" ||
+        incoming.method === "POST" && chatPath.test(route) && (!incoming.headers["content-encoding"] || incoming.headers["content-encoding"] === "identity"))) {
+      outgoing.writeHead(404, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({ error: { message: "Rosetta поддерживает только текстовый Chat Completions и список моделей." } }));
+      return;
+    }
     const inference = incoming.method === "POST" && inferencePath.test(route);
     const headers = { ...incoming.headers, host: `127.0.0.1:${upstreamPort}` };
     delete headers.authorization;
@@ -130,10 +144,10 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       }
       body = Buffer.concat(chunks, bytes);
       try {
-        const request = applyGeneration(JSON.parse(body.toString()), options);
-        const adapted = activeProfile === seppiaDflashProfile && options.adaptive !== false
+        const request = applyGeneration(JSON.parse(body.toString()), options, activeProfile);
+        const adapted = activeProfile === seppiaDflashProfile && adaptiveEnabled(options)
           ? adaptChat(request, admitted > 1 || queue.size > 0) : request;
-        body = Buffer.from(JSON.stringify(activeProfile === "strata" ? adapted : recoverToolLoop(adapted)));
+        body = Buffer.from(JSON.stringify(activeProfile === "strata" || rosetta ? adapted : recoverToolLoop(adapted)));
       }
       catch { /* Let the model server handle a malformed payload. */ }
       delete headers["transfer-encoding"];
@@ -178,14 +192,23 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       attempt.once("response", response => {
         const status = response.statusCode ?? 502;
         const success = status >= 200 && status < 300;
+        let firstAt: number | undefined;
         const reader = activity && success ? usageReader(
           response.headers["content-type"]?.startsWith("text/event-stream") === true,
-          () => { activity.outputAt = Date.now(); },
+          () => { activity.outputAt = Date.now(); firstAt ??= activity.outputAt; },
         ) : null;
         if (reader) response.on("data", chunk => reader.write(chunk));
         outgoing.writeHead(status, response.headers);
         pipeline(response, outgoing, error => {
           const result = reader?.finish();
+          if (rosetta && currentEpoch === epoch && activity && result?.timings && !result.failed && !error) {
+            const row = result.timings;
+            llamaMetrics = {
+              decode_tok_s: row.predicted_per_second, generated_tokens: row.predicted_n,
+              ttft_s: firstAt == null ? undefined : (firstAt - activity.startedAt) / 1000,
+              prefill_s: row.prompt_ms / 1000, prompt_tokens: result.usage?.inputTokens, reused_tokens: row.cache_n,
+            };
+          }
           finish(Boolean(error) || !success || result?.failed === true, result?.usage);
         });
       });
@@ -227,7 +250,8 @@ export function modelProxy(localPort = modelPort, upstreamPort = tunnelPort) {
       return { active: active.size, queued: queue.size, streaming, paused, oldestRequestAt, lastActivity };
     },
     setGeneration(value: Generation) { generation = value; },
-    setInference(value: Inference) { epoch++; totals = value; },
+    setInference(value: Inference) { epoch++; totals = value; llamaMetrics = null; },
+    llamaMetrics() { return llamaMetrics; },
     inference() { return totals; },
   };
 }

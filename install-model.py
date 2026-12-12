@@ -18,7 +18,7 @@ def write_config(path, value):
 parser = argparse.ArgumentParser()
 parser.add_argument("--context", type=int, choices=(32768, 65536, 131072, 204800, 409600, 1048576))
 parser.add_argument("--max-tokens", type=int)
-parser.add_argument("--profile", choices=("seppia-dflash2",))
+parser.add_argument("--profile", choices=("seppia-dflash2", "rosetta"))
 args = parser.parse_args()
 if (args.context is None) != (args.max_tokens is None):
     parser.error("--context and --max-tokens must be set together")
@@ -58,6 +58,23 @@ for provider_id, path, title in (
         }],
     }
     changed = True
+
+rosetta = {
+    "baseUrl": "http://127.0.0.1:18098/rosetta/v1", "api": "openai-completions", "apiKey": "local",
+    "models": [{
+        "id": "rosetta-inkling2-mini-q5-k-m", "name": "Rosetta · Inkling-2-Mini · Q5 · 32K",
+        "contextWindow": 32768, "maxTokens": 8192, "reasoning": False, "input": ["text"],
+    }],
+}
+if "rentgpu-rosetta" not in providers:
+    providers["rentgpu-rosetta"] = rosetta
+    changed = True
+if args.profile == "rosetta":
+    if (args.context, args.max_tokens) != (32768, 8192):
+        parser.error("Rosetta requires 32768 context and 8192 output")
+    if changed:
+        write_config(config_path, config)
+    raise SystemExit(0)
 
 if args.context is not None:
     provider = providers["teraferma-qwen4"]

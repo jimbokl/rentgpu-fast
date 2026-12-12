@@ -11,13 +11,14 @@ runtime=seppia-sm89-linux-x86_64.gz
 if [[ -s cloud/$runtime ]]; then (cd cloud && shasum -a 256 --status -c runtime.sha256); fi
 
 state="$HOME/.local/share/rentgpu-fast"
-install -d "$state/cloud" "$state/strata" "$HOME/.ssh"
+install -d "$state/rosetta" "$state/cloud" "$state/strata" "$HOME/.ssh"
 install -m 644 install-model.py "$state/install-model.py"
 chmod 700 "$HOME/.ssh"
 install -m 644 patches/SEPPIA-LICENSE patches/SEPPIA-THIRD-PARTY-NOTICES.txt "$state/cloud/"
 for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh range-download.py shard-sizes.txt runtime.sha256 runtime-context.sha256 runtime-sm86.sha256 runtime-compat.sh; do
     install -m 644 "cloud/$file" "$state/cloud/$file"
 done
+install -m 644 cloud/{runtime-compat.sh,range-download.py} rosetta/{setup-cloud.sh,prepare-cloud.sh,start-cloud.sh,runtime.sh} "$state/rosetta/"
 for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh profile.json; do
     install -m 644 "strata/$file" "$state/strata/$file"
 done

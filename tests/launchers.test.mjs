@@ -317,3 +317,42 @@ test("syncs the Pi model and dedicated Freehand and OpenCode defaults", async t 
     assert.ok(current.name.endsWith(label));
   }
 });
+
+test("Rosetta registers a separate Pi provider and leaves Qwen clients unchanged", async t => {
+  const { root, env } = await sandbox(t, "pi-rosetta");
+  const pi = join(root, "pi");
+  const run = args => execFileSync("python3", [fileURLToPath(shell("install-model.py")), ...args], { env: { ...env, HOME: root, PI_CODING_AGENT_DIR: pi } });
+  run(["--profile", "seppia-dflash2", "--context", "409600", "--max-tokens", "98304"]);
+  const snapshot = () => Promise.all([join(pi, "models.json"), ...["freehand/data/config.json", "opencode/config/opencode.json"]
+    .map(file => join(root, ".local/share/rentgpu-fast", file))].map(file => readFile(file, "utf8")));
+  const before = await snapshot();
+  const provider = JSON.parse(before[0]).providers["rentgpu-rosetta"];
+  assert.equal(provider.baseUrl, "http://127.0.0.1:18098/rosetta/v1");
+  assert.equal(provider.models[0].contextWindow, 32768);
+  run(["--profile", "rosetta", "--context", "32768", "--max-tokens", "8192"]);
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("Seppia waits for the previous listener on the selected port and only starts once", async t => {
+  const { createServer } = await import("node:net");
+  const { root, env, script, stub } = await sandbox(t, "seppia-wait");
+  const listener = createServer();
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => listener.close());
+  await mkdir(join(root, "bin"));
+  await writeFile(join(root, ".ready"), "");
+  await stub("flock", "exit 0");
+  await writeFile(join(root, "bin", "seppia"), '#!/bin/sh\necho "$6" >> launches\n', { mode: 0o755 });
+  const path = await script("cloud/start-cloud.sh");
+  const port = String(listener.address().port);
+  execFileSync("bash", [path, port, "65536", "off"], { env });
+  await sleep(350);
+  await assert.rejects(stat(join(root, "launches")), { code: "ENOENT" });
+  listener.close();
+  let launched = "";
+  for (let i = 0; i < 80 && !launched; i++) {
+    await sleep(50);
+    launched = await readFile(join(root, "launches"), "utf8").catch(() => "");
+  }
+  assert.equal(launched, port + "\n");
+});

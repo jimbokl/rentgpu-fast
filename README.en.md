@@ -16,8 +16,8 @@ cd rentgpu-fast
 
 1. Register the displayed SSH public key in your rental account.
 2. Open **RentGPU Fast** in BB, select **Провайдер аренды**, and save the provider's API key.
-3. Use **Профиль запуска** to choose an engine. **Seppia · DFlash2** supports RTX 3090 and 4090 with 200K, 400K (new default) and 1M windows. Choose the matching Seppia model in Pi. Astra S4 limits reasoning to 3,072 tokens by default and 1,024 during contention. Use **Настройки модели** to disable adaptive requests. Seppia generates sequentially and can park prefixes in up to 4 GiB of private shared memory on eligible hosts. Strata supports RTX 3090, 4090 and 5090. Click **Проверить цену** before renting.
-4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select **Qwen4 35B · RentGPU Fast** in Pi.
+3. Use **Модель и профиль** to select [Rosetta Q5 for Pi](docs/rosetta.md) with a 32K window for Ghidra text, or choose a Qwen4 engine. **Seppia · DFlash2** supports RTX 3090 and 4090 with 200K, 400K (new default) and 1M windows. Choose the matching Seppia model in Pi. Astra S4 limits reasoning to 3,072 tokens by default and 1,024 during contention. Use **Настройки модели** to disable adaptive requests and set a manual reasoning cap up to 65,536. Existing manual settings take precedence during migration. Seppia generates sequentially and can park prefixes in up to 4 GiB of private shared memory on eligible hosts. Strata supports RTX 3090, 4090 and 5090. Click **Проверить цену** before renting.
+4. Click **Запустить сервер и начать работать**. Once the panel reports readiness, select the corresponding Qwen4 or Rosetta model in a new Pi chat.
 5. Click **Остановить сервер** to stop. The panel shows elapsed billed time, usage, and the idle countdown.
 
 The **Параллельные запросы агентов** setting limits concurrent model requests to 1, 2, or 3 (the default). Extra requests wait in order. You can change the limit during a rental. [RTX 4090 context and Pi concurrency results](benchmarks/vast-seppia-matrix-2026-12-11.md)
