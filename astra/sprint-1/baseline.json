@@ -1,0 +1,42 @@
+{
+  "sessions": 1,
+  "outputs": 147,
+  "errors": 3,
+  "aborted": 0,
+  "malformed": 0,
+  "finish": {
+    "length": 10,
+    "toolUse": 133,
+    "stop": 4,
+    "other": 0
+  },
+  "total": {
+    "output": 259879,
+    "durationMs": 1267708
+  },
+  "thinkingOnly": {
+    "count": 9,
+    "output": 73728,
+    "durationMs": 239863,
+    "afterTool": 8
+  },
+  "cache": {
+    "afterThinkingOnly": {
+      "known": 9,
+      "zero": 9,
+      "missing": 0
+    },
+    "afterOther": {
+      "known": 137,
+      "zero": 0,
+      "missing": 0
+    }
+  },
+  "recovery": {
+    "requested": 0,
+    "nextText": 0,
+    "nextTool": 0,
+    "nextOther": 0,
+    "missing": 0
+  }
+}

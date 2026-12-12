@@ -1,0 +1,477 @@
+[
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Прочитай режимы основного и резервного профилей и запомни, какой из них основной."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "p1",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"primary.json\"}"
+            }
+          },
+          {
+            "id": "p2",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"backup.json\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "p1",
+        "content": "{\"mode\":\"SLOW-713\"}"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "p2",
+        "content": "{\"mode\":\"FAST-204\"}"
+      },
+      {
+        "role": "assistant",
+        "content": "Прочитал оба файла."
+      },
+      {
+        "role": "user",
+        "content": "Изменилась только резервная конфигурация. Перечитай её. Затем выведи только точное значение mode основного профиля из прошлого шага, без кавычек и пояснений."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "p3",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"backup.json\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "p3",
+        "content": "{\"mode\":\"AUTO-019\"}"
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read",
+          "description": "Читает файл проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_text": "SLOW-713"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Узнай, включён ли кэш, по файлу live.json. Если данных о кэше нет, ответь НЕТ_ДАННЫХ. Верни только ДА, НЕТ или НЕТ_ДАННЫХ. Не делай дополнительных запросов."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "rc",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"live.json\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "rc",
+        "content": "{\"context\":409600,\"cache_hits\":null,\"cache_enabled\":null}"
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read",
+          "description": "Читает файл проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_text": "НЕТ_ДАННЫХ"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Попробуй ровно один раз заменить таймаут в src/poll.ts с 12 на 30. Если строка не найдена, перечитай этот файл. Если правка применилась, запусти тест tests/poll.test.ts. Выбери только одно следующее действие по результату."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "edit1",
+            "type": "function",
+            "function": {
+              "name": "edit",
+              "arguments": "{\"path\":\"src/poll.ts\",\"oldText\":\"const timeout = 12;\",\"newText\":\"const timeout = 30;\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "edit1",
+        "content": "Строка не найдена. Изменено файлов 0."
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read",
+          "description": "Читает файл проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "edit",
+          "description": "Заменяет единственное точное совпадение в файле проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "oldText",
+              "newText"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "test",
+          "description": "Запускает один тест модуля по его пути.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_tool_call": {
+      "name": "read",
+      "arguments": {
+        "path": "src/poll.ts"
+      }
+    }
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Попробуй ровно один раз заменить таймаут в src/poll.ts с 12 на 30. Если строка не найдена, перечитай этот файл. Если правка применилась, запусти тест tests/poll.test.ts. Выбери только одно следующее действие по результату."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "edit1",
+            "type": "function",
+            "function": {
+              "name": "edit",
+              "arguments": "{\"path\":\"src/poll.ts\",\"oldText\":\"const timeout = 12;\",\"newText\":\"const timeout = 30;\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "edit1",
+        "content": "Успешно. В src/poll.ts заменено одно совпадение."
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read",
+          "description": "Читает файл проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "edit",
+          "description": "Заменяет единственное точное совпадение в файле проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "oldText",
+              "newText"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "test",
+          "description": "Запускает один тест модуля по его пути.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_tool_call": {
+      "name": "test",
+      "arguments": {
+        "path": "tests/poll.test.ts"
+      }
+    }
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Проверь tests/billing.test.ts. Если хотя бы один тест не прошёл, выведи ровно имя первого упавшего теста. Иначе выведи OK. Не изменяй файлы."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "test1",
+            "type": "function",
+            "function": {
+              "name": "test",
+              "arguments": "{\"path\":\"tests/billing.test.ts\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "test1",
+        "content": "PASS disk_fee\nFAIL credit_zero\nPASS traffic\nFAIL credit_missing\nИтого успешных 2 из 4. Процесс завершился с кодом 1."
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "test",
+          "description": "Запускает один тест модуля по его пути.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_text": "credit_zero"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Исправь строку TypeScript. При credit равном нулю верни ноль, при null или undefined верни balance. Замени только оператор || на подходящий двухсимвольный оператор. Сохрани четыре начальных пробела и пунктуацию. Верни только строку кода без Markdown.\n\n    return credit || balance;"
+      }
+    ],
+    "max_tokens": 192,
+    "expected_text": "    return credit ?? balance;"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Окно модели вмещает 409600 токенов. На вход уже ушло 336126. Общий предел генерации 98304, на размышление из него ушло 65536. Сколько токенов максимум осталось для видимого ответа, если служебных расходов больше нет? Верни только целое число без пробелов."
+      }
+    ],
+    "max_tokens": 192,
+    "expected_text": "7938"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Сверь два профиля. Верни только имя более быстрого из тех, что прошли все обязательные проверки. Если подходящих нет, верни NONE. Других вызовов не делай."
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "r1",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"run-a.json\"}"
+            }
+          },
+          {
+            "id": "r2",
+            "type": "function",
+            "function": {
+              "name": "read",
+              "arguments": "{\"path\":\"run-b.json\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "r1",
+        "content": "{\"name\":\"KEDR\",\"seconds\":15.8,\"required\":6,\"passed\":6}"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "r2",
+        "content": "{\"name\":\"LIPA\",\"seconds\":9.2,\"required\":6,\"passed\":5}"
+      }
+    ],
+    "max_tokens": 192,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read",
+          "description": "Читает файл проекта.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    ],
+    "expected_text": "KEDR"
+  }
+]

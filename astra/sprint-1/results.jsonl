@@ -1,0 +1,54 @@
+{"profile": "full", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "7079170de9f07f309287cc92e527d806ce74bf6baa1e3dd993cf5499cc675533", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "full", "case": 1, "correct": true, "finish": "stop", "input": 1273, "cached": 0, "output": 7, "wall_s": 49.601}
+{"profile": "full", "case": 2, "correct": false, "finish": "stop", "input": 1175, "cached": 1024, "output": 2, "wall_s": 23.723}
+{"profile": "full", "case": 3, "correct": true, "finish": "tool_calls", "input": 1376, "cached": 0, "output": 27, "wall_s": 26.581}
+{"profile": "full", "case": 4, "correct": true, "finish": "tool_calls", "input": 1380, "cached": 1344, "output": 39, "wall_s": 9.458}
+{"profile": "full", "case": 5, "correct": false, "finish": "stop", "input": 1182, "cached": 0, "output": 35, "wall_s": 28.022}
+{"profile": "full", "case": 6, "correct": true, "finish": "stop", "input": 987, "cached": 0, "output": 7, "wall_s": 19.593}
+{"profile": "full", "case": 7, "correct": false, "finish": "stop", "input": 1004, "cached": 896, "output": 132, "wall_s": 27.484}
+{"profile": "full", "case": 8, "correct": false, "finish": "stop", "input": 1213, "cached": 1024, "output": 107, "wall_s": 26.942}
+{"profile": "compact", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "91eb82774ff2af291f581432475cb905216cdff9c635c8f0a466c91fcb7f30d3", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "compact", "case": 1, "correct": true, "finish": "stop", "input": 696, "cached": 0, "output": 7, "wall_s": 19.958}
+{"profile": "compact", "case": 2, "correct": false, "finish": "stop", "input": 598, "cached": 448, "output": 2, "wall_s": 11.023}
+{"profile": "compact", "case": 3, "correct": true, "finish": "tool_calls", "input": 799, "cached": 0, "output": 27, "wall_s": 25.931}
+{"profile": "compact", "case": 4, "correct": true, "finish": "tool_calls", "input": 803, "cached": 768, "output": 39, "wall_s": 8.47}
+{"profile": "compact", "case": 5, "correct": false, "finish": "tool_calls", "input": 605, "cached": 0, "output": 28, "wall_s": 19.459}
+{"profile": "compact", "case": 6, "correct": true, "finish": "stop", "input": 410, "cached": 0, "output": 7, "wall_s": 18.181}
+{"profile": "compact", "case": 7, "correct": false, "finish": "stop", "input": 427, "cached": 320, "output": 135, "wall_s": 23.968}
+{"profile": "compact", "case": 8, "correct": false, "finish": "stop", "input": 636, "cached": 448, "output": 3, "wall_s": 12.073}
+{"profile": "focus", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "focus", "case": 1, "correct": true, "finish": "stop", "input": 741, "cached": 0, "output": 7, "wall_s": 20.856}
+{"profile": "focus", "case": 2, "correct": false, "finish": "stop", "input": 643, "cached": 512, "output": 2, "wall_s": 9.234}
+{"profile": "focus", "case": 3, "correct": true, "finish": "tool_calls", "input": 844, "cached": 0, "output": 27, "wall_s": 27.859}
+{"profile": "focus", "case": 4, "correct": true, "finish": "tool_calls", "input": 848, "cached": 672, "output": 28, "wall_s": 12.248}
+{"profile": "focus", "case": 5, "correct": false, "finish": "stop", "input": 650, "cached": 0, "output": 4, "wall_s": 17.866}
+{"profile": "focus", "case": 6, "correct": true, "finish": "stop", "input": 455, "cached": 0, "output": 7, "wall_s": 15.213}
+{"profile": "focus", "case": 7, "correct": false, "finish": "length", "input": 472, "cached": 352, "output": 192, "wall_s": 34.236}
+{"profile": "focus", "case": 8, "correct": false, "finish": "stop", "input": 681, "cached": 512, "output": 3, "wall_s": 10.379}
+{"profile": "balanced", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "7879e4cc5e4f87703e9d1bbd6c2bd0bc6cb4f26e66f99bb5c015d5df54aeb32d", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "balanced", "case": 1, "correct": true, "finish": "stop", "input": 707, "cached": 0, "output": 7, "wall_s": 19.992}
+{"profile": "balanced", "case": 2, "correct": false, "finish": "stop", "input": 609, "cached": 480, "output": 2, "wall_s": 7.6}
+{"profile": "balanced", "case": 3, "correct": true, "finish": "tool_calls", "input": 810, "cached": 0, "output": 27, "wall_s": 29.267}
+{"profile": "balanced", "case": 4, "correct": true, "finish": "tool_calls", "input": 814, "cached": 640, "output": 39, "wall_s": 15.114}
+{"profile": "balanced", "case": 5, "correct": false, "finish": "tool_calls", "input": 616, "cached": 0, "output": 28, "wall_s": 19.053}
+{"profile": "balanced", "case": 6, "correct": true, "finish": "stop", "input": 421, "cached": 0, "output": 7, "wall_s": 15.51}
+{"profile": "balanced", "case": 7, "correct": false, "finish": "stop", "input": 438, "cached": 320, "output": 102, "wall_s": 17.89}
+{"profile": "balanced", "case": 8, "correct": false, "finish": "stop", "input": 647, "cached": 480, "output": 3, "wall_s": 11.567}
+{"profile": "focus", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "focus", "case": 1, "correct": true, "finish": "stop", "input": 741, "cached": 0, "output": 7, "wall_s": 19.424}
+{"profile": "focus", "case": 2, "correct": false, "finish": "stop", "input": 643, "cached": 512, "output": 2, "wall_s": 7.126}
+{"profile": "focus", "case": 3, "correct": true, "finish": "tool_calls", "input": 844, "cached": 0, "output": 27, "wall_s": 24.372}
+{"profile": "focus", "case": 4, "correct": true, "finish": "tool_calls", "input": 848, "cached": 672, "output": 28, "wall_s": 11.986}
+{"profile": "focus", "case": 5, "correct": false, "finish": "stop", "input": 650, "cached": 0, "output": 4, "wall_s": 19.081}
+{"profile": "focus", "case": 6, "correct": true, "finish": "stop", "input": 455, "cached": 0, "output": 7, "wall_s": 22.767}
+{"profile": "focus", "case": 7, "correct": false, "finish": "stop", "input": 472, "cached": 352, "output": 94, "wall_s": 16.922}
+{"profile": "focus", "case": 8, "correct": false, "finish": "stop", "input": 681, "cached": 512, "output": 3, "wall_s": 11.933}
+{"profile": "full", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "7079170de9f07f309287cc92e527d806ce74bf6baa1e3dd993cf5499cc675533", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0"}
+{"profile": "full", "case": 1, "correct": true, "finish": "stop", "input": 1273, "cached": 0, "output": 7, "wall_s": 19.999}
+{"profile": "full", "case": 2, "correct": false, "finish": "stop", "input": 1175, "cached": 1024, "output": 2, "wall_s": 13.841}
+{"profile": "full", "case": 3, "correct": true, "finish": "tool_calls", "input": 1376, "cached": 0, "output": 27, "wall_s": 23.701}
+{"profile": "full", "case": 4, "correct": true, "finish": "tool_calls", "input": 1380, "cached": 1344, "output": 39, "wall_s": 6.955}
+{"profile": "full", "case": 5, "correct": false, "finish": "stop", "input": 1182, "cached": 0, "output": 35, "wall_s": 28.53}
+{"profile": "full", "case": 6, "correct": true, "finish": "stop", "input": 987, "cached": 0, "output": 7, "wall_s": 18.988}
+{"profile": "full", "case": 7, "correct": false, "finish": "length", "input": 1004, "cached": 896, "output": 192, "wall_s": 29.256}
+{"profile": "full", "case": 8, "correct": false, "finish": "stop", "input": 1213, "cached": 1024, "output": 116, "wall_s": 33.66}

@@ -1,0 +1,16 @@
+{"profile": "observed", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0", "cases": [2, 5, 8], "messages_sha256": "d4cf0903457f4123b98ebaaa14335ce56f63cbfc3ba25981d5072fbdbb1c4e3c"}
+{"profile": "observed", "case": 2, "correct": false, "finish": "stop", "input": 661, "cached": 0, "output": 2, "wall_s": 43.007}
+{"profile": "observed", "case": 5, "correct": true, "finish": "stop", "input": 663, "cached": 0, "output": 3, "wall_s": 40.21}
+{"profile": "observed", "case": 8, "correct": true, "finish": "stop", "input": 711, "cached": 512, "output": 4, "wall_s": 29.268}
+{"profile": "focus", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6e6eee9e8c550df99b07659998c73bbdb5316a09042c48e4996049feb56807a0", "cases": [2, 5, 8]}
+{"profile": "focus", "case": 2, "correct": false, "finish": "stop", "input": 643, "cached": 0, "output": 2, "wall_s": 31.643}
+{"profile": "focus", "case": 5, "correct": false, "finish": "stop", "input": 650, "cached": 0, "output": 4, "wall_s": 36.28}
+{"profile": "focus", "case": 8, "correct": false, "finish": "stop", "input": 681, "cached": 512, "output": 3, "wall_s": 23.017}
+{"profile": "focus", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6808c8dd9ce7512675950bd0883c187b6287c5a3c51494cfc2f8e6f29bc3f1a0", "cases": [1, 2, 3]}
+{"profile": "focus", "case": 1, "correct": true, "finish": "stop", "input": 631, "cached": 0, "output": 3, "wall_s": 28.227}
+{"profile": "focus", "case": 2, "correct": true, "finish": "stop", "input": 620, "cached": 0, "output": 3, "wall_s": 29.824}
+{"profile": "focus", "case": 3, "correct": true, "finish": "stop", "input": 680, "cached": 512, "output": 3, "wall_s": 21.214}
+{"profile": "observed", "model": "qwen4-abliterated", "seed": 1729, "temperature": 0, "thinking": false, "prompt_sha256": "33b9bc245cf86d9007342c9ab35cb6499ea154c10c90b74e2868673a4c93e878", "replay_sha256": "6808c8dd9ce7512675950bd0883c187b6287c5a3c51494cfc2f8e6f29bc3f1a0", "cases": [1, 2, 3], "messages_sha256": "0528a6cf86248a2958c07c985d2445aa8002610991852b9c02b822dfdb5f5b32"}
+{"profile": "observed", "case": 1, "correct": true, "finish": "stop", "input": 646, "cached": 0, "output": 3, "wall_s": 37.588}
+{"profile": "observed", "case": 2, "correct": true, "finish": "stop", "input": 633, "cached": 0, "output": 3, "wall_s": 32.8}
+{"profile": "observed", "case": 3, "correct": true, "finish": "stop", "input": 709, "cached": 512, "output": 3, "wall_s": 23.43}

@@ -2,6 +2,8 @@
 
 Run Qwen4 35B with a 204,800-token context on a rented RTX 4090, from BB on a Mac. The plugin selects Teraferma or Vast.ai instances, prepares the model, opens a local OpenAI-compatible endpoint over SSH, and stops the rental after ten idle minutes. Chats stay in BB.
 
+[ASTRA](astra/README.md) is an optional Pi extension for Seppia with agent instructions, recovery tests and Russian-language replay cases.
+
 ## First run
 
 Install BB with your chosen harness and Node.js with npm. Verify your rental account and add funds.

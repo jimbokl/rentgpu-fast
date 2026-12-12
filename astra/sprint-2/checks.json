@@ -1,0 +1,59 @@
+{
+  "host": "Apple M1, 16 GiB",
+  "target": "Qwen4-35B-A3B-CHiPS-Abliterated-UD-IQ1_S",
+  "splash": "1.7.7-m1.1",
+  "splashSha256": "ea73ee2fad9e2d799fa4d0c088a3c63f5a6063b8533ad4c53593b7e9d46874b0",
+  "node": "v24.22.3",
+  "pi": "1.10.0",
+  "splashFlags": {
+    "--weights": "original",
+    "--max-context": "4096",
+    "--max-memory": "6.4G",
+    "--max-concurrent-requests": "1",
+    "--expert-memory": "1050M",
+    "--ple-memory": "32M",
+    "--max-cache-disk": "1G",
+    "--kv-format": "int8",
+    "--state-format": "fp32",
+    "--verify-rows": "auto"
+  },
+  "publishedProxyCommit": "50243d579854d2c4fa16861e4a8b60bea9993929",
+  "proxySha256": {
+    "published": {
+      "model-proxy.ts": "9ec3142bcebc401d670f78d56ce6681471dd72633d9be9154aaeaa9e5865a9e2",
+      "generation.ts": "d6bc4d6101685ba84ddaa636b4b9792119c4d8a41d1ed7e3eb2adf8300ce1bb6",
+      "inference.ts": "01ba67163011315c58b0ea734b550df116d92f4cac3ee8a648ec3200d4d948e0",
+      "tool-loop.ts": "9048ec177e24fe747d9508ead3375a5de180cf87cc8662ca3801009ba20f46d2"
+    },
+    "experimental": {
+      "model-proxy.ts": "269a435808bb933ce65c11ef0a7d4a1110b6bd60cefbfb11f0b56d40c53ab7e0",
+      "generation.ts": "832596a3d310c29b9baee8cbb02e5cc5d7e30105f6bf41f376f2f0e781432839",
+      "inference.ts": "01ba67163011315c58b0ea734b550df116d92f4cac3ee8a648ec3200d4d948e0",
+      "tool-loop.ts": "9048ec177e24fe747d9508ead3375a5de180cf87cc8662ca3801009ba20f46d2"
+    }
+  },
+  "extensionSha256": "c4e92de83e436418e778597fb55ec46fe3c36ea578db3eab973151761f8a458c",
+  "checks": {
+    "direct": {
+      "tests": 60,
+      "pass": 60,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    "published": {
+      "tests": 60,
+      "pass": 60,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    "experimental": {
+      "tests": 60,
+      "pass": 60,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    }
+  }
+}
