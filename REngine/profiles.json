@@ -40,5 +40,26 @@
     "model": "rosetta-seppia-native-seal2-d7-c98304",
     "engine": "Seppia · контекст 98K",
     "start": "deep"
+  },
+  "rosetta-native": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-win-native-seal2-d7-c32768",
+    "engine": "Seppia Windows · DFlash2",
+    "start": "native"
+  },
+  "rosetta-native-int8": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-win-native-int8-d7-c16384",
+    "engine": "Seppia Windows · INT8 16K",
+    "start": "native-int8"
+  },
+  "rosetta-seppia-int8": {
+    "backend": "rosetta",
+    "url": "http://127.0.0.1:8199/v1",
+    "model": "rosetta-seppia-native-int8-d7-c16384",
+    "engine": "Seppia WSL · INT8 16K",
+    "start": "seppia-int8"
   }
 }

@@ -73,6 +73,7 @@ serve)
     prefill="${6:-1024}"
     [[ "$format" =~ ^(native|Q[458]_0)$ && "$kv" =~ ^(seal2|int8|bf16)$ && "$count" =~ ^[0-7]$ ]]
     [[ "$context" =~ ^[0-9]+$ && "$prefill" =~ ^[0-9]+$ ]]
+    (( prefill >= 128 && prefill <= 3072 )) || { echo "Use prefill 128..3072" >&2; exit 1; }
     model="$cache/rosetta-compat-$format.gguf"
     if [[ "$format" == native ]]; then
         model="$engine/data/$model_name"

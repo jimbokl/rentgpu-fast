@@ -70,6 +70,12 @@ enum Action {
     /// Отправить один запрос. Без аргумента читает stdin
     Ask {
         prompt: Option<String>,
+        /// Читать массив сообщений в формате JSON из stdin
+        #[arg(long, conflicts_with = "prompt")]
+        messages: bool,
+        /// Вернуть счётчики потока в stderr в формате JSON
+        #[arg(long)]
+        stats_json: bool,
         #[command(flatten)]
         mode: Reasoning,
         #[arg(long, default_value_t = 1536, conflicts_with = "think65")]
@@ -121,6 +127,19 @@ enum Action {
     Results,
     /// Сравнить два сохранённых прогона без подключения к модели
     Compare { first: String, second: String },
+}
+fn parse_messages(s: &str) -> Result<Vec<Value>> {
+    let v: Vec<Value> = serde_json::from_str(s)?;
+    ensure!(
+        !v.is_empty()
+            && v.iter().all(|m| {
+                m.as_object().is_some_and(|o| o.len() == 2)
+                    && matches!(m["role"].as_str(), Some("system" | "user" | "assistant"))
+                    && m["content"].is_string()
+            }),
+        "Ожидается массив текстовых сообщений с полями role и content"
+    );
+    Ok(v)
 }
 fn valid(s: &str) -> bool {
     s.len() <= 90
@@ -233,6 +252,8 @@ fn select(list: &Profiles, key: &str, start: bool) -> Result<()> {
                     | "deep"
                     | "long"
                     | "native"
+                    | "native-int8"
+                    | "seppia-int8"
             ),
             "Неизвестный движок"
         );
@@ -567,7 +588,13 @@ fn main() -> Result<()> {
                 mode,
             )?;
         }
-        Some(Action::Ask { prompt, mode, max }) => {
+        Some(Action::Ask {
+            prompt,
+            mode,
+            max,
+            messages,
+            stats_json,
+        }) => {
             let (think, max) = if mode.think65 {
                 (true, api::DEEP_TOTAL)
             } else {
@@ -582,15 +609,22 @@ fn main() -> Result<()> {
                 !query.trim().is_empty() && max > 0,
                 "Нужен запрос и положительный лимит"
             );
+            let input = if messages {
+                parse_messages(&query)?
+            } else {
+                vec![json!({"role":"user","content":query})]
+            };
             let profile = lookup(&list, &current)?;
             profile.ready()?;
-            let reply = profile.answer(
-                &[json!({"role":"user","content":query})],
-                max,
-                think,
-                &mut io::stdout(),
-            )?;
-            reply.show();
+            let reply = profile.answer(&input, max, think, &mut io::stdout())?;
+            if stats_json {
+                eprintln!(
+                    "{}",
+                    json!({"model":profile.model,"seconds":reply.seconds,"ttft":reply.first,"text_s":reply.visible,"usage":reply.usage,"finish":reply.finish})
+                );
+            } else {
+                reply.show();
+            }
         }
         Some(Action::Check {
             suite,
@@ -646,6 +680,16 @@ mod tests {
             assert!(!valid(s))
         }
         assert!(valid("inkling-2.0"))
+    }
+    #[test]
+    fn prepared_messages() {
+        let v =
+            parse_messages(r#"[{"role":"system","content":"A"},{"role":"user","content":"B"}]"#)
+                .unwrap();
+        assert_eq!(v[1]["content"], "B");
+        assert!(parse_messages("[]").is_err());
+        assert!(parse_messages(r#"[{"role":"tool","content":"X"}]"#).is_err());
+        assert!(Cli::try_parse_from(["re", "ask", "--messages", "plain"]).is_err());
     }
     #[test]
     fn deep_cli() {

@@ -37,6 +37,18 @@ python matrix.py qwen-daily ros-stock ros-dflash trial-daily --name shortlist
 python retest.py generic --url http://127.0.0.1:8080/v1 --model my-model --name trial-full --suite series --against reports/3090/qwen.metrics.jsonl
 ```
 
+## Накладные расходы REngine
+
+[Парное сравнение двух клиентов на одном сервере](reports/3090/README.md#rengine-и-прямой-запрос-к-seppia). Соберите REngine в режиме release, запустите `..\REngine\start.cmd switch qwen` и оставьте сервер свободным на время проверки.
+
+```powershell
+python -X utf8 shell_ab.py --name cli-v1
+python -X utf8 shell_ab.py --name cli-hot-v1 --prime
+python -X utf8 shell_ab.py --name cli-hot-v1 --summarize
+```
+
+Два прохода по 30 задачам `quick`. Каждый клиент отвечает на каждое задание и первым, и вторым. Всего 120 измеренных обращений за серию. Вариант `--prime` предварительно отправляет все 30 запросов для прогрева кэша. Время подготовки и проверки C исключено. Прерванную серию начинайте заново под другим именем. Параметр `--summarize` пересобирает отчёт из уже полученных локальных оценок. В `results/<имя>.pairs.jsonl` остаются только метрики, в остальных локальных файлах есть и ответы.
+
 ## Установка
 
 Используйте весь репозиторий. Промпты общих задач берутся из соседней [папки benchmarks](../benchmarks). В Windows нужны Python 3.10+ и WSL2. Linux может выполнить весь цикл самостоятельно. Для проверки C используйте Ubuntu 24.04, Python 3.12 и отдельную среду. Команды ниже рассчитаны на новую среду. Для существующей задайте путь к её интерпретатору в `RETEST_PYTHON`.
@@ -161,3 +173,14 @@ bash engine.sh preflight
 ```
 
 Для WSL `stage` держит дополнительную проверенную копию GGUF на ext4. Предусмотрите ещё около 20 ГБ. На машине с нестабильным доступом WSL к CUDA проверьте работоспособность перед переключением. Скрипт запуска делает до пяти попыток только при немедленной ошибке инициализации `cudaErrorDevicesUnavailable`.
+
+Для первой проверки в Windows после сборки используйте `..\REngine\start.cmd switch rosetta-native`. Из терминала можно выбрать другие параметры.
+
+```powershell
+powershell -NoProfile -File serve.ps1 stop-rosetta
+powershell -NoProfile -File serve.ps1 rosetta -Profile native -KV int8 -Context 16384 -DraftTokens 7 -Prefill 2048
+python retest.py rosetta --suite quick --name ros-native-int8 --against reports/3090/qwen-daily.metrics.jsonl
+..\REngine\start.cmd switch qwen
+```
+
+Вариант с окном 16 384 подходит для `quick`. Для длинных заданий верните 32 768 или больше. У этой сборки Inkling максимальное значение `-Prefill` равно 3072. Проверка выполняется до остановки текущего сервера.

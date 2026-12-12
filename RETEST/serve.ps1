@@ -1,7 +1,7 @@
 # Windows + WSL2 preset. Do not stop any server without checking its identity first.
 param(
     [ValidateSet('status','rosetta','qwen','stop-rosetta')][string]$Action='status',
-    [ValidateSet('stock','direct','dflash','batch','ngram','seppia','deep','long','native')][string]$Profile='stock',
+    [ValidateSet('stock','direct','dflash','batch','ngram','seppia','deep','long','native','native-int8','seppia-int8')][string]$Profile='stock',
     [ValidateRange(1,7)][int]$DraftTokens=7,
     [ValidateSet('seal2','int8','bf16')][string]$KV='seal2',
     [ValidateRange(128,8192)][int]$Prefill=1024,
@@ -35,7 +35,7 @@ function Test-ModelFile {
 function Wait-LocalModel([int]$Port,[string]$Name,[int]$Seconds,$Child=$null) {
     $end=(Get-Date).AddSeconds($Seconds)
     do {
-        if ($Child -and $Child.HasExited) {throw "Server exited ($($Child.ExitCode)). See RETEST/cache logs."}
+        if ($Child -and $Child.HasExited) {throw "Server on port $Port exited before readiness. See RETEST/cache logs."}
         $health=Get-LocalHealth $Port
         if ($health.status -eq 'ok') {
             $models=Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/models" -TimeoutSec 5
@@ -88,8 +88,17 @@ if ($Action -eq 'status') {
 }
 if ($Action -eq 'stop-rosetta') {Stop-OwnRosetta; exit 0}
 if ($Action -eq 'qwen') {Stop-OwnRosetta; Start-LocalQwen; exit 0}
+if ($Profile -in 'native-int8','seppia-int8') {
+    $Profile=$Profile.Split('-')[0]
+    $KV='int8'
+    $Context=16384
+    $Prefill=2048
+    $DraftTokens=7
+}
 if ($Profile -eq 'deep') {$Profile='seppia';$Context=98304}
 if ($Profile -eq 'long') {$Context=81920}
+# Inkling prefill uses at most 64 tiles of 64 rows, including a 1024-row window.
+if ($Profile -in 'native','seppia' -and $Prefill -gt 3072) {throw 'Inkling prefill must be <= 3072'}
 if ($Profile -eq 'seppia') {
     $alias="rosetta-seppia-native-$KV-d$DraftTokens"
     if ($Context -ne 32768) {$alias+="-c$Context"}

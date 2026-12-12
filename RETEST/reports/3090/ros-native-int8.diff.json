@@ -1,0 +1,226 @@
+{
+  "zerocontam": {
+    "strict": {
+      "n": 12,
+      "clusters": 10,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 12,
+      "clusters": 10,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": null
+  },
+  "RE": {
+    "strict": {
+      "n": 30,
+      "clusters": 28,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 30,
+      "clusters": 28,
+      "only_a": 1,
+      "only_b": 0,
+      "pp": -3.3333333333333335,
+      "low": -10.354064039408865,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 18,
+      "clusters": 18,
+      "only_a": 0,
+      "only_b": 1,
+      "pp": 5.555555555555555,
+      "low": 0.0,
+      "high": 16.666666666666668
+    }
+  },
+  "O0": {
+    "strict": {
+      "n": 10,
+      "clusters": 10,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 10,
+      "clusters": 10,
+      "only_a": 1,
+      "only_b": 0,
+      "pp": -10.0,
+      "low": -30.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 4,
+      "clusters": 4,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "humaneval_track_b": {
+    "strict": {
+      "n": 11,
+      "clusters": 11,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 11,
+      "clusters": 11,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 11,
+      "clusters": 11,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "O2": {
+    "strict": {
+      "n": 12,
+      "clusters": 12,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 12,
+      "clusters": 12,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 6,
+      "clusters": 6,
+      "only_a": 0,
+      "only_b": 1,
+      "pp": 16.666666666666664,
+      "low": 0.0,
+      "high": 50.0
+    }
+  },
+  "O1": {
+    "strict": {
+      "n": 3,
+      "clusters": 3,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 3,
+      "clusters": 3,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 3,
+      "clusters": 3,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  },
+  "mbpp": {
+    "strict": {
+      "n": 7,
+      "clusters": 7,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 7,
+      "clusters": 7,
+      "only_a": 1,
+      "only_b": 0,
+      "pp": -14.285714285714285,
+      "low": -42.857142857142854,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 7,
+      "clusters": 7,
+      "only_a": 0,
+      "only_b": 1,
+      "pp": 14.285714285714285,
+      "low": 0.0,
+      "high": 42.857142857142854
+    }
+  },
+  "O3": {
+    "strict": {
+      "n": 5,
+      "clusters": 5,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "match": {
+      "n": 5,
+      "clusters": 5,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    },
+    "unit": {
+      "n": 5,
+      "clusters": 5,
+      "only_a": 0,
+      "only_b": 0,
+      "pp": 0,
+      "low": 0.0,
+      "high": 0.0
+    }
+  }
+}

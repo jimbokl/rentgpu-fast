@@ -142,6 +142,8 @@ pub struct Stats {
     pub text: String,
     pub tokens: Option<u64>,
     pub first: Option<f64>,
+    pub visible: Option<f64>,
+    pub usage: Value,
     pub seconds: f64,
     pub finish: String,
 }
@@ -189,6 +191,7 @@ fn stream(input: impl BufRead, out: &mut impl Write, start: Instant) -> Result<S
             bail!("Сервер сообщил об ошибке генерации")
         }
         if let Some(n) = event["usage"]["completion_tokens"].as_u64() {
+            res.usage = event["usage"].clone();
             res.tokens = Some(n)
         }
         let c = &event["choices"][0];
@@ -204,6 +207,9 @@ fn stream(input: impl BufRead, out: &mut impl Write, start: Instant) -> Result<S
             res.first = Some(start.elapsed().as_secs_f64());
         }
         if let Some(text) = delta["content"].as_str() {
+            if res.visible.is_none() && !text.is_empty() {
+                res.visible = Some(start.elapsed().as_secs_f64());
+            }
             res.text.push_str(text);
             out.write_all(clean(text).as_bytes())?;
             out.flush()?;
@@ -255,6 +261,8 @@ mod tests {
         assert_eq!(buf, b"ok");
         assert_eq!(r.text, "ok");
         assert_eq!(r.tokens, Some(10));
+        assert_eq!(r.usage["completion_tokens"], 10);
+        assert!(r.visible.is_some() && r.visible >= r.first);
     }
     #[test]
     fn empty_length_is_an_error() {

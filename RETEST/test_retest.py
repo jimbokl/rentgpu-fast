@@ -15,6 +15,8 @@ import prepare
 import prompt
 import report
 import retest
+import shell_ab
+import shell_report
 
 
 def response(chunks):
@@ -52,6 +54,36 @@ class Fixtures(TestCase):
         rows[1]["turns"] = 2
         self.assertIsNone(report.metrics(rows)["draft_pct"])
         self.assertIsNone(report.metrics(rows)["prefill_s"])
+
+    def test_shell_balanced_order(self):
+        items = list(shell_ab.sequence([{"id": "a"}, {"id": "b"}]))
+        self.assertEqual(len(items), 8)
+        self.assertEqual([x[2] for x in items[:4]], ["direct", "rengine", "rengine", "direct"])
+        rows = [
+            dict(
+                id=t["id"],
+                cluster=t["id"],
+                rep=r,
+                client=c,
+                position=p,
+                strict=True,
+                seconds=1,
+                wall=1 + (0.01 if c == "rengine" else 0),
+                ttft=0.1,
+                wall_first=0.1,
+                cached_tokens=0,
+                input_tokens=10,
+                tokens=50,
+                identical=True,
+            )
+            for r, t, c, p in items
+        ]
+        self.assertAlmostEqual(shell_report.interval(rows)[0], 10)
+        self.assertIn("4/4 pairs", shell_report.table(rows))
+        with self.assertRaises(ValueError):
+            shell_report.table(rows[:-1])
+        with self.assertRaises(ValueError):
+            shell_report.table(rows + [rows[0]])
 
     def test_sizes_and_ids(self):
         t = bench.read(Path("data/tasks.jsonl"))
