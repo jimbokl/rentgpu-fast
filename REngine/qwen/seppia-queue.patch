@@ -1,0 +1,624 @@
+--- a/include/seppia/engine.h
++++ b/include/seppia/engine.h
+@@ -51,6 +51,7 @@
+     std::optional<uint64_t> seed;
+     std::span<const int32_t> forced;
+     std::shared_ptr<TokenConstraint> constraint;
++    struct DecodeSlice* slice = nullptr;
+ };
+ 
+ struct PromptImage {
+--- /dev/null
++++ b/include/seppia/slice.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include "seppia/engine.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++
++namespace seppia {
++
++struct DecodeSlice {
++    const std::atomic<int>* quantum_factor = nullptr;
++    std::chrono::milliseconds quantum{};
++    std::size_t limit_bytes = 0;
++    std::size_t bytes = 0;
++    std::unique_ptr<std::byte[]> buffer;
++    tier::Entry entry;
++    GenerateStats totals;
++    int32_t anchor = 0;
++    uint64_t draft_seed = 0;
++    int switches = 0;
++    bool pending = false;
++    bool paused = false;
++};
++
++}  // namespace seppia
+--- a/src/engine/host/scheduler.h
++++ b/src/engine/host/scheduler.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "seppia/engine.h"
++#include "seppia/slice.h"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -69,6 +70,9 @@
+     std::optional<std::string> failure_;
+     std::optional<Clock::time_point> started_at_;
+     bool end_ = false;
++    int emitted_ = 0;
++    uint64_t digest_ = 0;
++    DecodeSlice slice_;
+ };
+ 
+ struct SchedulerStats {
+@@ -79,7 +83,7 @@
+ 
+ class Scheduler {
+   public:
+-    Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue);
++    Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue, int quantum_ms = -1);
+     ~Scheduler();
+ 
+     Scheduler(const Scheduler&) = delete;
+@@ -92,7 +96,7 @@
+ 
+   private:
+     void worker_loop();
+-    void run_job(Job& job);
++    bool run_job(Job& job);
+ 
+     Engine& engine_;
+     const std::vector<int32_t> stop_list_;
+@@ -103,6 +107,10 @@
+     std::deque<std::shared_ptr<Job>> waiting_;
+     std::shared_ptr<Job> active_;
+     bool closed_ = false;
++    const int quantum_ms_;
++    const bool log_digest_;
++    std::atomic<int> quantum_factor_{0};
++    void update_quantum_locked();
+     std::thread worker_;
+ };
+ 
+--- a/src/engine/host/scheduler.cpp
++++ b/src/engine/host/scheduler.cpp
+@@ -1,6 +1,8 @@
+ #include "engine/host/scheduler.h"
+ 
+ #include "core/host/log.h"
++#include "core/host/math.h"
++#include "core/host/os.h"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -52,7 +54,7 @@
+ 
+ void Job::mark_started() {
+     std::lock_guard lock(mu_);
+-    started_at_ = Clock::now();
++    if (!started_at_) started_at_ = Clock::now();
+ }
+ 
+ void Job::push(const std::vector<int32_t>& tokens) {
+@@ -80,11 +82,14 @@
+     cv_.notify_all();
+ }
+ 
+-Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue)
++Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue, int quantum_ms)
+     : engine_(engine),
+       stop_list_(std::move(stop_ids)),
+       stop_set_(stop_list_.begin(), stop_list_.end()),
+       max_queue_(std::max(0, max_queue)),
++      quantum_ms_(std::clamp(quantum_ms < 0 ? env::integer_or("RENGINE_QUANTUM_MS", 0)
++                                            : quantum_ms, 0, 30000)),
++      log_digest_(env::integer_or("RENGINE_QUEUE_DIGEST", 0) == 1),
+       worker_([this] { worker_loop(); }) {}
+ 
+ Scheduler::~Scheduler() { close(); }
+@@ -96,6 +101,7 @@
+         const int in_flight = static_cast<int>(waiting_.size()) + (active_ != nullptr ? 1 : 0);
+         if (closed_ || in_flight >= 1 + max_queue_) return false;
+         waiting_.push_back(std::move(job));
++        quantum_factor_.store(1, std::memory_order_relaxed);
+     }
+     cv_.notify_all();
+     return true;
+@@ -110,6 +116,8 @@
+         auto it = std::find(waiting_.begin(), waiting_.end(), job);
+         if (it != waiting_.end()) {
+             waiting_.erase(it);
++            job->slice_.buffer.reset();
++            update_quantum_locked();
+             removed = true;
+         }
+     }
+@@ -131,6 +139,7 @@
+         closed_ = true;
+         for (auto& job : waiting_) {
+             job->cancel();
++            job->slice_.buffer.reset();
+             job->fail("server shutting down");
+             job->finish();
+         }
+@@ -139,6 +148,12 @@
+     }
+     cv_.notify_all();
+     if (worker_.joinable()) worker_.join();
++}
++
++void Scheduler::update_quantum_locked() {
++    const bool fresh = std::any_of(waiting_.begin(), waiting_.end(),
++                                   [](const auto& job) { return !job->slice_.paused; });
++    quantum_factor_.store(waiting_.empty() ? 0 : (fresh ? 1 : 4), std::memory_order_relaxed);
+ }
+ 
+ void Scheduler::worker_loop() {
+@@ -151,21 +166,34 @@
+             job = waiting_.front();
+             waiting_.pop_front();
+             active_ = job;
+-        }
+-        run_job(*job);
+-        job->finish();
++            update_quantum_locked();
++            if (quantum_ms_ > 0) {
++                std::size_t available = std::size_t{1536} << 20;
++                for (const auto& other : waiting_) {
++                    available -= std::min(available, other->slice_.bytes);
++                }
++                job->slice_.limit_bytes = std::min(available, std::size_t{320} << 20);
++            }
++        }
++        const bool paused = run_job(*job);
+         {
+             std::lock_guard lock(mu_);
+             active_.reset();
+-        }
+-    }
+-}
+-
+-void Scheduler::run_job(Job& job) {
+-    if (job.is_cancelled()) return;
++            if (paused && !closed_ && !job->is_cancelled()) {
++                waiting_.push_back(job);
++                continue;
++            }
++        }
++        job->slice_.buffer.reset();
++        job->finish();
++    }
++}
++
++bool Scheduler::run_job(Job& job) {
++    if (job.is_cancelled()) return false;
+     job.mark_started();
+ 
+-    int emitted = 0;
++    int& emitted = job.emitted_;
+     std::vector<int32_t> batch;
+     const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
+         batch.clear();
+@@ -177,6 +205,7 @@
+             }
+             batch.push_back(tok);
+             ++emitted;
++            if (log_digest_) job.digest_ = math::hash_combine(job.digest_, static_cast<uint32_t>(tok));
+             if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled()) {
+                 keep_going = false;
+                 break;
+@@ -189,10 +218,24 @@
+     try {
+         const Prompt prompt{job.prompt_ids, job.images};
+         const auto on_prefill = [&](int reused) { job.record_reused_tokens(reused); };
++        Sampling sampling = job.sampling;
++        auto& slice = job.slice_;
++        if (quantum_ms_ > 0 && sampling.temperature == 0.0f && sampling.forced.empty() &&
++            job.images.empty()) {
++            slice.quantum_factor = &quantum_factor_;
++            slice.quantum = std::chrono::milliseconds(quantum_ms_);
++            sampling.slice = &slice;
++        }
+         const GenerateStats st = engine_.generate(
+-            prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
++            prompt, job.max_new_tokens, sampling, stop_list_, on_tokens, job.cancel_token(),
+             on_prefill);
+         char fields[256];
++        if (slice.paused) {
++            std::snprintf(fields, sizeof(fields), "id=%s switch=%d generated=%d bytes=%zu",
++                          job.id.c_str(), slice.switches, emitted, slice.bytes);
++            log::emit("yield", fields);
++            return true;
++        }
+         std::snprintf(fields, sizeof(fields),
+                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
+                       job.id.c_str(),
+@@ -200,6 +243,11 @@
+                       st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
+                       st.prefill_s, st.decode_s);
+         log::emit("request", fields);
++        if (log_digest_) {
++            std::snprintf(fields, sizeof(fields), "id=%s tokens=%d digest=%016llx",
++                          job.id.c_str(), emitted, static_cast<unsigned long long>(job.digest_));
++            log::emit("token_check", fields);
++        }
+     } catch (const std::exception& e) {
+         log::error(std::string("generation failed: ") + e.what());
+         job.fail(std::string("generation failed: ") + e.what());
+@@ -207,6 +255,7 @@
+         log::error("generation failed: unknown exception");
+         job.fail("generation failed: unknown exception");
+     }
++    return false;
+ }
+ 
+ }  // namespace seppia
+--- a/src/engine/cuda/live.cpp
++++ b/src/engine/cuda/live.cpp
+@@ -4,6 +4,10 @@
+ #include "core/host/math.h"
+ #include "core/host/parse.h"
+ #include "core/host/perf.h"
++#include "core/host/os.h"
++#include "seppia/slice.h"
++#include "tier/cuda/internal.h"
++#include <new>
+ #include "engine/cuda/session.h"
+ #include "engine/host/options.h"
+ #include "image/image.h"
+@@ -303,11 +307,23 @@
+         const auto t_req = std::chrono::steady_clock::now();
+ 
+         try {
+-            const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
+-            stats.reuse = pre.reuse;
+-            stats.reused_tokens = pre.reused_tokens;
+-            if (on_prefill) {
+-                on_prefill(pre.cancelled ? 0 : pre.reused_tokens);
++            DecodeSlice* slice = sampling.slice;
++            if (slice && (!use_spec || runtime_->family_name() != "qwen4" ||
++                          drafter_->kind() != draft::Kind::dflash2)) {
++                slice = nullptr;
++            }
++            const bool resumed = slice && slice->paused;
++            Session::PrefillOutcome pre;
++            if (resumed) {
++                restore_slice(*slice);
++                stats = slice->totals;
++            } else {
++                pre = session_->prepare_and_prefill(prompt, cancel);
++                stats.reuse = pre.reuse;
++                stats.reused_tokens = pre.reused_tokens;
++                if (on_prefill) {
++                    on_prefill(pre.cancelled ? 0 : pre.reused_tokens);
++                }
+             }
+ 
+             if (pre.cancelled) {
+@@ -328,10 +344,12 @@
+                 return stats;
+             }
+ 
+-            bool saw_first = false;
++            bool saw_first = resumed;
+             auto decode_t0 = t_req;
++            bool can_pause = slice != nullptr;
+             std::vector<int32_t> generated;
+             generated.reserve(static_cast<std::size_t>(budget));
++            if (resumed) generated.push_back(slice->anchor);
+             auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
+                 if (!saw_first && !chunk.empty()) {
+                     const auto t_first = std::chrono::steady_clock::now();
+@@ -341,7 +359,14 @@
+                     saw_first = true;
+                 }
+                 generated.insert(generated.end(), chunk.begin(), chunk.end());
+-                return on_tokens ? on_tokens(chunk) : true;
++                if (on_tokens && !on_tokens(chunk)) return false;
++                const int factor = can_pause ? slice->quantum_factor->load(std::memory_order_relaxed) : 0;
++                if (factor && std::chrono::steady_clock::now() - decode_t0 >= slice->quantum * factor) {
++                    const auto prior = resumed ? slice->entry.tokens.size() : prompt.ids.size();
++                    slice->pending = reserve_slice(*slice, static_cast<int>(prior + generated.size() - 1));
++                    can_pause = false;
++                }
++                return true;
+             };
+ 
+             const models::SpecStats dec =
+@@ -353,20 +378,27 @@
+             cuda::sync_download(runtime_->stream());
+ 
+             if (saw_first) {
+-                stats.decode_s = dec.generated_tokens > 1 ? seconds_since(decode_t0) : 0.0;
++                if (dec.generated_tokens > 1) stats.decode_s += seconds_since(decode_t0);
+             } else {
+                 stats.prefill_s = seconds_since(t_req);
+                 stats.ttft_s = stats.prefill_s;
+                 stats.decode_s = 0.0;
+             }
+             stats.generated_tokens = dec.generated_tokens;
+-            stats.spec_rounds = dec.rounds;
+-            stats.spec_accepted_tokens = dec.accepted_tokens;
++            stats.spec_rounds += dec.rounds;
++            stats.spec_accepted_tokens += dec.accepted_tokens;
+             stats.finish = (hit_ctx_cap && dec.finish == FinishReason::length)
+                                ? FinishReason::ctx_limit
+                                : dec.finish;
+ 
+             const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
++            if (slice && slice->paused) {
++                const auto save_t0 = std::chrono::steady_clock::now();
++                save_slice(*slice, prompt.ids, std::span(generated).first(materialized));
++                stats.decode_s += seconds_since(save_t0);
++                slice->totals = stats;
++                return stats;
++            }
+             const bool drafter_synced =
+                 drafter_ == nullptr || use_spec || materialized == 0;
+             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
+@@ -424,6 +456,74 @@
+         if (store_) cached_stats_.parking = store_->stats();
+     }
+ 
++    std::vector<ConstDeviceSpan> slice_spans(int pos) const {
++        auto spans = runtime_->park_read_spans(pos);
++        const auto draft = drafter_->checkpoint_read_spans();
++        spans.insert(spans.end(), draft.begin(), draft.end());
++        return spans;
++    }
++
++    bool reserve_slice(DecodeSlice& slice, int pos) const {
++        const auto spans = slice_spans(pos);
++        const auto bytes = tier::validate_spans<ConstDeviceSpan>(spans, "slice", "reserve");
++        if (!bytes || bytes > slice.limit_bytes ||
++            os::ram_available_bytes() < bytes + (std::size_t{1024} << 20)) return false;
++        slice.buffer.reset(new (std::nothrow) std::byte[bytes]);
++        if (!slice.buffer) return false;
++        slice.bytes = bytes;
++        return true;
++    }
++
++    void save_slice(DecodeSlice& slice, std::span<const int32_t> prompt,
++                    std::span<const int32_t> tail) {
++        if (slice.switches == 0) {
++            session_->park_checkpoint();
++            slice.entry.tokens.assign(prompt.begin(), prompt.end());
++        }
++        auto& entry = slice.entry;
++        entry.tokens.insert(entry.tokens.end(), tail.begin(), tail.end());
++        runtime_->save_device_checkpoint();
++        drafter_->save_checkpoint(runtime_->stream());
++        entry.runtime_metadata = runtime_->checkpoint_metadata();
++        const auto ctx = drafter_->context_tokens();
++        entry.drafter_context.assign(ctx.begin(), ctx.end());
++        const auto spans = slice_spans(static_cast<int>(entry.tokens.size()));
++        if (tier::validate_spans<ConstDeviceSpan>(spans, "slice", "save") != slice.bytes ||
++            !runtime_->can_adopt_device_checkpoint(entry.runtime_metadata, entry.tokens) ||
++            !drafter_->can_adopt_checkpoint(entry.drafter_context)) {
++            throw std::runtime_error("invalid decode checkpoint");
++        }
++        tier::copy_spans_d2h(slice.buffer.get(), spans, runtime_->stream());
++        cuda::sync_download(runtime_->stream());
++        session_->forget_state();
++        ++slice.switches;
++    }
++
++    void restore_slice(DecodeSlice& slice) {
++        session_->park_checkpoint();
++        session_->forget_state();
++        const auto& entry = slice.entry;
++        auto spans = runtime_->park_write_spans(static_cast<int>(entry.tokens.size()));
++        const auto draft = drafter_->checkpoint_write_spans();
++        spans.insert(spans.end(), draft.begin(), draft.end());
++        if (!slice.buffer || tier::validate_spans<DeviceSpan>(spans, "slice", "restore") != slice.bytes) {
++            throw std::runtime_error("decode checkpoint size mismatch");
++        }
++        tier::copy_spans_h2d(slice.buffer.get(), spans, runtime_->stream());
++        cuda::sync_setup(runtime_->stream());
++        slice.buffer.reset();
++        slice.bytes = 0;
++        if (!runtime_->adopt_device_checkpoint(entry.runtime_metadata, entry.tokens) ||
++            !drafter_->adopt_checkpoint(entry.drafter_context, runtime_->stream())) {
++            throw std::runtime_error("decode checkpoint restore failed");
++        }
++        runtime_->restore_device_checkpoint();
++        drafter_->restore_checkpoint(runtime_->stream());
++        session_->note_decoded(entry.tokens, true);
++        slice.paused = false;
++        slice.pending = false;
++    }
++
+     void finalize_request_metrics(const GenerateStats& stats) {
+         perf::state().emit(perf::Summary{
+             .kv_format = kv::name_of(kv_format_),
+--- a/src/models/qwen4/qwen4_spec.cpp
++++ b/src/models/qwen4/qwen4_spec.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "core/cuda/check.h"
+ #include "core/host/check.h"
++#include "seppia/slice.h"
+ #include "models/common/spec_helpers.h"
+ #include "models/qwen4/qwen4_kernels.h"
+ 
+@@ -181,16 +182,23 @@
+                                            nullptr};
+ 
+     TokenConstraint* constraint = sampling.constraint.get();
+-    int32_t anchor =
+-        sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
+-                          first_logits_dev, constraint);
+-    if (constraint != nullptr) constraint->accept(anchor);
+-    ++stats.generated_tokens;
+-    if (on_tokens) {
+-        const std::array<int32_t, 1> emitted{anchor};
+-        if (!on_tokens(emitted)) {
+-            stats.finish = FinishReason::cancelled;
+-            return stats;
++    DecodeSlice* slice = sampling.slice;
++    const bool resumed = slice && slice->switches > 0;
++    int32_t anchor;
++    if (resumed) {
++        anchor = slice->anchor;
++        stats.generated_tokens = slice->totals.generated_tokens;
++    } else {
++        anchor = sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
++                                   first_logits_dev, constraint);
++        if (constraint != nullptr) constraint->accept(anchor);
++        ++stats.generated_tokens;
++        if (on_tokens) {
++            const std::array<int32_t, 1> emitted{anchor};
++            if (!on_tokens(emitted)) {
++                stats.finish = FinishReason::cancelled;
++                return stats;
++            }
+         }
+     }
+     if (is_stop_token(anchor, stop_ids)) {
+@@ -202,13 +210,13 @@
+         return stats;
+     }
+ 
+-    int pos = start_pos;
++    int pos = start_pos + stats.generated_tokens - 1;
+     if (pos >= state_->max_ctx) {
+         stats.finish = FinishReason::ctx_limit;
+         return stats;
+     }
+ 
+-    uint64_t draft_seed = rng.seed;
++    uint64_t draft_seed = resumed ? slice->draft_seed : rng.seed;
+     auto next_draft_seed = [&]() noexcept { return draft_seed++; };
+     const uint16_t* const taps_dev =
+         wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
+@@ -265,6 +273,13 @@
+                 stats.finish = finish_reason_of(hit_cancel || cancel.is_requested(), hit_stop, hit_len);
+                 break;
+             }
++            if (slice && slice->pending) {
++                drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
++                slice->paused = true;
++                slice->anchor = next_tok;
++                slice->draft_seed = draft_seed;
++                break;
++            }
+             const std::array<int32_t, 1> verified{next_tok};
+             anchor = next_tok;
+             prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
+@@ -357,6 +372,14 @@
+                 constraint->accept(committed[static_cast<std::size_t>(i)]);
+             }
+         }
++        if (slice && slice->pending) {
++            drafter.finish_round(emit_span.first(static_cast<std::size_t>(accepted)),
++                                 nullptr, taps_dev, round_pos + 1, stream_.get());
++            slice->paused = true;
++            slice->anchor = next_tok;
++            slice->draft_seed = draft_seed;
++            break;
++        }
+         anchor = next_tok;
+         prop = drafter.advance(
+             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+--- a/tests/cpu/engine_scheduler.cpp
++++ b/tests/cpu/engine_scheduler.cpp
+@@ -23,6 +23,81 @@
+         if (b.end) break;
+     }
+     return tokens;
++}
++
++struct RoundEngine final : Engine {
++    std::vector<int> order;
++    std::vector<int> factors;
++    std::function<void(int)> visit;
++
++    std::string_view model_id() const noexcept override { return "test"; }
++    int max_ctx_tokens() const noexcept override { return 64; }
++    bool has_vision() const noexcept override { return false; }
++    LiveStats live_stats() const override { return {}; }
++
++    GenerateStats generate(const Prompt& prompt, int, const Sampling& sampling,
++                           std::span<const int32_t>,
++                           const std::function<bool(std::span<const int32_t>)>& emit,
++                           CancelToken, const std::function<void(int)>& prefill) override {
++        const int id = prompt.ids[0];
++        order.push_back(id);
++        visit(id);
++        auto* slice = sampling.slice;
++        factors.push_back(slice ? slice->quantum_factor->load() : -1);
++        const bool resumed = slice && slice->paused;
++        if (!resumed) prefill(1);
++        const int32_t tok = id * 10 + (resumed ? 1 : 0);
++        const bool more = emit(std::span(&tok, 1));
++        if (slice) {
++            slice->paused = !resumed && more && slice->quantum_factor->load();
++            if (slice->paused) ++slice->switches;
++        }
++        return {};
++    }
++};
++
++void test_round_robin(bool withdraw, int quantum) {
++    RoundEngine engine;
++    Scheduler sched(engine, {}, 2, quantum);
++    auto make = [](int tag, float temp) {
++        Sampling sampling;
++        sampling.temperature = temp;
++        return std::make_shared<Job>(std::vector<int32_t>{tag}, 2, sampling);
++    };
++    auto a = make(1, 0.0f);
++    auto b = make(2, 0.0f);
++    auto c = make(3, 0.7f);
++    bool submitted = false;
++    bool accepted = false;
++    std::optional<Clock::time_point> first;
++    engine.visit = [&](int id) {
++        if (id == 1 && !submitted) {
++            submitted = true;
++            first = a->started_at();
++            accepted = sched.submit(b) && sched.submit(c) && !sched.submit(make(4, 0.0f));
++        }
++        if (id == 2 && withdraw) sched.withdraw(a);
++    };
++    SEPPIA_TEST_CHECK(sched.submit(a));
++    const auto out_a = drain_job(*a);
++    SEPPIA_TEST_CHECK(accepted);
++    const auto out_b = drain_job(*b);
++    const auto out_c = drain_job(*c);
++    sched.close();
++    SEPPIA_TEST_CHECK(first && a->started_at() == first);
++    SEPPIA_TEST_EQ(a->reused_tokens(), 1);
++    std::vector<int> expected{1, 2, 3};
++    if (quantum && !withdraw) expected.push_back(1);
++    if (quantum) expected.push_back(2);
++    SEPPIA_TEST_CHECK(engine.order == expected);
++    if (quantum && !withdraw) {
++        const std::vector<int> factors{1, 1, -1, 4, 0};
++        SEPPIA_TEST_CHECK(engine.factors == factors);
++    }
++    SEPPIA_TEST_CHECK(out_a == (quantum && !withdraw ? std::vector<int32_t>{10, 11}
++                                                   : std::vector<int32_t>{10}));
++    SEPPIA_TEST_CHECK(out_b == (quantum ? std::vector<int32_t>{20, 21} : std::vector<int32_t>{20}));
++    SEPPIA_TEST_CHECK(out_c == std::vector<int32_t>{30});
+ }
+ 
+ void test_zero_copy_prompt_move() {
+@@ -169,6 +244,9 @@
+         test_zero_copy_prompt_move();
+         test_fifo_and_bounded_queue();
+         test_mid_run_cancel_token();
++        test_round_robin(false, 0);
++        test_round_robin(false, 500);
++        test_round_robin(true, 500);
+         test_close_fails_waiting_jobs();
+     });
+ }

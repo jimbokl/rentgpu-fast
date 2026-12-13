@@ -6,6 +6,11 @@ runtime=/opt/astra-3090/runtime
 active=/opt/retest-qwen/active
 stock=$runtime/start-s4.sh
 threads=${RENGINE_PLE_THREADS:-}
+quantum=${RENGINE_QUANTUM_MS:-0}
+if [[ ! "$quantum" =~ ^(0|[1-9][0-9]{2,4})$ ]] || (( quantum > 30000 )); then
+    echo 'RENGINE_QUANTUM_MS must be 0 (FIFO) or 100..30000' >&2
+    exit 2
+fi
 if [[ -n "$threads" && ! "$threads" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
     echo 'RENGINE_PLE_THREADS must be between 1 and 32' >&2
     exit 2
@@ -40,7 +45,15 @@ trap 'rm -f -- "$tmp"' EXIT
     else
         cat "$stock"
     fi
-} | sed "s|^exec \./multi-build/seppia-multi serve |exec $exe serve |" >"$tmp"
+} | {
+    if (( quantum )); then
+        grep -aFq RENGINE_QUANTUM_MS "$exe" || { echo "Build with QWEN_QUEUE=1" >&2; exit 2; }
+        sed "1a export RENGINE_QUANTUM_MS=$quantum"
+    else
+        sed '1a unset RENGINE_QUANTUM_MS'
+    fi
+} | sed -e '1a unset RENGINE_QUEUE_DIGEST' \
+        -e "s|^exec \./multi-build/seppia-multi serve |exec $exe serve |" >"$tmp"
 bash -n "$tmp"
 mv -T "$tmp" "$active/start.sh"
 echo "Registered $exe for the next launch. Running processes are unchanged."

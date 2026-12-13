@@ -44,6 +44,12 @@ case "${QWEN_PLE:-0}" in
     *) echo "QWEN_PLE must be 0 or 1" >&2; exit 2 ;;
 esac
 
+case "${QWEN_QUEUE:-0}" in
+    0) ;;
+    1) patches+=("$here/seppia-queue.patch") ;;
+    *) echo "QWEN_QUEUE must be 0 or 1" >&2; exit 2 ;;
+esac
+
 case "${QWEN_ROUNDS:-0}:${QWEN_PLANNER:-0}" in
     0:0) ;;
     1:0) patches+=("$here/seppia-rounds.patch") ;;
@@ -88,9 +94,9 @@ if [[ $action == build ]]; then
         -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
         -DSEPPIA_ENABLE_CUDA=ON -DSEPPIA_BUILD_CLI=ON -DSEPPIA_BUILD_TESTS=ON
     cmake --build "$build" --parallel "${JOBS:-2}" --target seppia \
-        test_text_grammar test_tool_loop test_text_stream test_serve_stats_http
-    ctest --test-dir "$build" -R '^(text_grammar|tool_loop|text_stream|serve_stats_http)$' \
-        --output-on-failure
+        test_text_grammar test_tool_loop test_text_stream test_serve_stats_http test_engine_scheduler
+    ctest --test-dir "$build" -R '^(text_grammar|tool_loop|text_stream|serve_stats_http|engine_scheduler)$' \
+        --timeout 60 --output-on-failure
     echo "$build/seppia"
 else
     c++ -std=c++20 -O3 -I"$src/src" -I"$src/include" -I"$cuda/include" \
