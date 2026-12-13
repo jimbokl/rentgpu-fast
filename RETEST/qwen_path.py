@@ -56,8 +56,8 @@ def summary(rows):
         )
 
 
-def check_large(tag):
-    model = bench.model_id(URL, "qwen", None)
+def check_large(tag, url=URL):
+    model = bench.model_id(url, "qwen", None)
     tests = [t for t in bench.read(bench.DATA / "context.jsonl") if t["id"].startswith("lookup-512-")]
     if len(tests) != 2:
         raise SystemExit("prepare context data first")
@@ -65,7 +65,7 @@ def check_large(tag):
         t["messages"][0]["content"] = f"Batch {tag}.\n" + t["messages"][0]["content"]
     previous = {}
     for t in tests * 2:
-        result = bench.ask(URL, model, t, "qwen")
+        result = bench.ask(url, model, t, "qwen")
         usage = result["usage"]
         cached = usage["prompt_tokens_details"]["cached_tokens"]
         size = usage["prompt_tokens"]
@@ -110,6 +110,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("label")
     p.add_argument("--tag", default="kvc01")
+    p.add_argument("--port", type=int, default=8098, help="local S4 port")
     p.add_argument("--compare", type=Path)
     p.add_argument(
         "--published", action="store_true", help="read from reports/3090 without calling the server"
@@ -120,6 +121,9 @@ def main():
         help="also alternate two 14.9k prompts after timing",
     )
     opt = p.parse_args()
+    if not 1 <= opt.port <= 65535:
+        p.error("invalid port")
+    url = f"http://127.0.0.1:{opt.port}/v1"
     if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", x) for x in (opt.label, opt.tag)):
         p.error("invalid label or tag")
     os.chdir(Path(__file__).resolve().parent)
@@ -135,7 +139,7 @@ def main():
     else:
         bench.OUT.mkdir(exist_ok=True)
     if not out.exists():
-        model = bench.model_id(URL, "qwen", None)
+        model = bench.model_id(url, "qwen", None)
         rows = []
         warm = dict(
             id="warm",
@@ -143,10 +147,10 @@ def main():
             max_tokens=80,
         )
         for _ in range(2):
-            bench.ask(URL, model, warm, "qwen")
+            bench.ask(url, model, warm, "qwen")
         with out.open("x", encoding="ascii") as f:
             for group, idx, t in cases(tasks, opt.tag):
-                a = bench.ask(URL, model, t, "qwen")
+                a = bench.ask(url, model, t, "qwen")
                 u = a["usage"]
                 row = dict(
                     group=group,
@@ -182,7 +186,7 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     if opt.large:
-        check_large(opt.tag)
+        check_large(opt.tag, url)
 
 
 if __name__ == "__main__":

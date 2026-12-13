@@ -78,6 +78,20 @@ python qwen_decode.py trial --port 8099 --repeats 2
 python qwen_sprint.py results/trial.decode.jsonl --trace /path/to/server.log --out results/trial.rounds.jsonl
 ```
 
+## Параллельное чтение Engram
+
+[Второй спринт](../../RETEST/reports/3090/qwen-ple.md) на i7-12700K и RTX 3090 сократил общее время контрольного блока на 7,2%. Для [патча](seppia-ple.patch) включите `QWEN_PLE=1` при сборке. Предел `RENGINE_PLE_THREADS` задаётся отдельно при запуске или установке. Значения от 1 до 32 ограничиваются доступными процессорами и размером пакета. По умолчанию используются четыре потока. Для существующей установки Astra в WSL выполните из корня проекта
+
+```bash
+export QWEN_PLE=1 QWEN_DECODE=0 QWEN_PLANNER=0 QWEN_ROUNDS=0
+JOBS=2 bash REngine/qwen/build.sh
+src=$(bash REngine/qwen/build.sh source)
+exe="$src-build-sm86/seppia"
+RENGINE_PLE_THREADS=16 bash REngine/qwen/install.sh "$exe"
+```
+
+Для возврата к четырём потокам зарегистрируйте тот же исполняемый файл без переменной `RENGINE_PLE_THREADS`. Команда установки меняет следующий запуск. Сохраните прежний путь к бинарнику при необходимости полного отката. На Windows [профиль Pi](../pi/README.md) использует зарегистрированную сборку.
+
 ## Установка и возврат к S4
 
 Нужна уже работающая локальная установка Astra с `/opt/astra-3090/runtime/start-s4.sh`. Запускайте установку от владельца этого профиля с правом записи в `/opt/retest-qwen`. Команда проверяет форму исходного запуска, кладёт исполняемый файл в каталог с его SHA-256 и создаёт отдельную копию команды запуска. Если параметры исходного S4 изменились, повторите установку с актуальным скриптом.

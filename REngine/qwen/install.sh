@@ -5,6 +5,11 @@ umask 077
 runtime=/opt/astra-3090/runtime
 active=/opt/retest-qwen/active
 stock=$runtime/start-s4.sh
+threads=${RENGINE_PLE_THREADS:-}
+if [[ -n "$threads" && ! "$threads" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
+    echo 'RENGINE_PLE_THREADS must be between 1 and 32' >&2
+    exit 2
+fi
 if [[ $# != 1 || ! -x "$1" || ! -f "$1" ]]; then
     echo 'Pass the path to the built seppia executable' >&2
     exit 2
@@ -28,7 +33,14 @@ fi
 [[ $(sha256sum <"$exe" | cut -d' ' -f1) == "$hash" ]]
 tmp=$(mktemp "$active/.start.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
-sed "s|^exec \./multi-build/seppia-multi serve |exec $exe serve |" "$stock" >"$tmp"
+{
+    if [[ -n "$threads" ]]; then
+        grep -aFq RENGINE_PLE_THREADS "$exe" || { echo "Build with QWEN_PLE=1" >&2; exit 2; }
+        sed "1a export RENGINE_PLE_THREADS=$threads" "$stock"
+    else
+        cat "$stock"
+    fi
+} | sed "s|^exec \./multi-build/seppia-multi serve |exec $exe serve |" >"$tmp"
 bash -n "$tmp"
 mv -T "$tmp" "$active/start.sh"
 echo "Registered $exe for the next launch. Running processes are unchanged."

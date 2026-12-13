@@ -38,6 +38,12 @@ if [[ $decode == 1 || $decode == top16 ]]; then
     headers+=("$here/kernels/re_top16.cuh")
     destinations+=(src/models/common)
 fi
+case "${QWEN_PLE:-0}" in
+    0) ;;
+    1) patches+=("$here/seppia-ple.patch") ;;
+    *) echo "QWEN_PLE must be 0 or 1" >&2; exit 2 ;;
+esac
+
 case "${QWEN_ROUNDS:-0}:${QWEN_PLANNER:-0}" in
     0:0) ;;
     1:0) patches+=("$here/seppia-rounds.patch") ;;
