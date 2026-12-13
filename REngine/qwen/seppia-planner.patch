@@ -1,0 +1,102 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -390,6 +390,7 @@
+     src/models/qwen4/qwen4_forward.cpp
+     src/models/qwen4/qwen4_kernels.cu
+     src/models/qwen4/qwen4_load.cpp
++    "${CMAKE_BINARY_DIR}/rengine_planner.o"
+     src/models/qwen4/qwen4_spec.cpp
+     src/models/qwen4/vision.cpp
+     src/models/qwen4/kernels/vision/vision.cu
+--- a/src/models/common/dflash2.cpp
++++ b/src/models/common/dflash2.cpp
+@@ -1089,6 +1089,11 @@
+     p.count_dev = &params_dev_->draft_count;
+     p.max_tokens = max_tokens_;
+     p.host_count = -1;
++    // Explicit --min-confidence 0 disables early exit, so all seven scores are valid.
++    if (!stochastic && max_tokens_ == 7 && step_cost_ratio_ == 0.0f && min_confidence_ == 0.0f) {
++        p.confidences_dev = params_dev_->draft_confidences;
++        p.host_count = 7;
++    }
+     if (stochastic && params_dev_ != nullptr) {
+         p.sparse_ids_dev = params_dev_->sparse_ids;
+         p.sparse_probs_dev = params_dev_->sparse_probs;
+--- a/src/models/qwen4/qwen4_spec.cpp
++++ b/src/models/qwen4/qwen4_spec.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "core/cuda/check.h"
+ #include "core/host/check.h"
++#include "core/host/os.h"
+ #include "models/common/spec_helpers.h"
+ #include "models/qwen4/qwen4_kernels.h"
+ 
+@@ -9,8 +10,14 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <cstring>
+ #include <vector>
++
++struct REForecast {
++    float confidence[7];
++};
++extern "C" int32_t rengine_prefix(REForecast, int32_t cap, bool calibrated) noexcept;
+ 
+ namespace seppia::models::qwen4 {
+ namespace {
+@@ -214,6 +221,11 @@
+         wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
+                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
+ 
++    const int policy = env::integer_or("RENGINE_POLICY", 0);
++    const bool schedule = (policy == 1 || policy == 2) &&
++                          drafter.kind() == draft::Kind::dflash2 && sampler.params.temperature == 0;
++    int decisions = 0;
++    int slots = 0;
+     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                            next_draft_seed(), stream_.get());
+@@ -233,9 +245,28 @@
+         const int rem_ctx = state_->max_ctx - pos;
+         const int rem_gen = max_new_tokens - stats.generated_tokens;
+         const int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
++        const bool plan = schedule && max_k > 0 && prop.max_tokens == 7 && prop.host_count == 7 &&
++                          prop.confidences_dev != nullptr && prop.tokens_dev != nullptr;
++        // The fixed-width proposal does not download a count. Reuse its 64-byte
++        // pinned slot for 28 bytes of scores before the existing stream sync.
++        auto* scores = state_->host_draft_count_pinned;
++        if (plan) {
++            const auto* begin = reinterpret_cast<const std::byte*>(scores);
++            const auto* limit = reinterpret_cast<const std::byte*>(state_->host_draft_tokens_pinned);
++            SEPPIA_CHECK(begin + sizeof(REForecast) <= limit, "draft score slot too small");
++            CUDA_CHECK(cudaMemcpyAsync(scores, prop.confidences_dev, sizeof(REForecast),
++                                       cudaMemcpyDeviceToHost, stream_.get()));
++        }
+         int k_draft = download_draft_tokens(prop, max_k, state_->host_draft_count_pinned,
+                                             state_->host_draft_tokens_pinned, stream_.get());
+ 
++        if (plan) {
++            REForecast input{};
++            std::memcpy(&input, scores, sizeof(input));
++            k_draft = std::clamp(rengine_prefix(input, k_draft, policy == 2), 0, k_draft);
++            ++decisions;
++            slots += k_draft;
++        }
+         if (constraint != nullptr && k_draft > 0) {
+             k_draft = clip_constrained_draft(
+                 constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
+@@ -364,7 +395,11 @@
+             stream_.get());
+     }
+ 
++    if (schedule) {
++        std::fprintf(stderr, "[rengine:plan] mode=%d decisions=%d slots=%d\n",
++                     policy, decisions, slots);
++    }
+     return stats;
+ }
+ 
+ }  // namespace seppia::models::qwen4

@@ -45,6 +45,7 @@ def main():
             *PACKS,
             "smoke",
             "quick",
+            "holdout",
             "full",
             "zero",
             "local",
@@ -127,7 +128,7 @@ def execute(args, url, model, p):
     start = time.perf_counter()
     bench.run(tasks, name, args.backend, url, model, s.startswith("think"), args.workers)
     ref = OUT / ("reference.grades.jsonl" if s == "full" else "reference-" + s + ".grades.jsonl")
-    if s in ("full", "quick", "smoke", "zero"):
+    if s in ("full", "quick", "holdout", "smoke", "zero"):
         ref = Path("fixtures/reference.jsonl")
     elif s == "local" and path.read_bytes() == Path("fixtures/local.jsonl").read_bytes():
         ref = Path("fixtures/reference-local.jsonl")

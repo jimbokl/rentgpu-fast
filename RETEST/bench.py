@@ -313,6 +313,7 @@ def main():
         choices=[
             "smoke",
             "quick",
+            "holdout",
             "full",
             "zero",
             "local",

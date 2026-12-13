@@ -54,6 +54,21 @@ def fetch(item):
     print(key, "OK")
 
 
+def holdout(tasks):
+    """One task per source, excluding quick and all decode calibration prompts."""
+    if len(tasks) < 382:
+        raise ValueError("missing full RE corpus")
+    seen = {t["cluster"] for t in tasks[:30] + [tasks[37], tasks[47]]}
+    selected = []
+    for task in tasks[30:382]:
+        if task["cluster"] not in seen:
+            selected.append(task)
+            seen.add(task["cluster"])
+            if len(selected) == 60:
+                return selected
+    raise ValueError("insufficient independent sources")
+
+
 def main():
     os.chdir(ROOT)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -76,6 +91,7 @@ def main():
 
     subset("smoke", tasks[:6])
     subset("quick", tasks[:30])
+    subset("holdout", holdout(tasks))
     subset("think", [dict(t, max_tokens=4096) for t in tasks[:24]])
     subset("think65", [dict(t, max_tokens=66536, thinking_budget_tokens=65000) for t in tasks[:24]])
     subset("think65-smoke", [dict(t, max_tokens=66536, thinking_budget_tokens=65000) for t in tasks[:6]])

@@ -1,0 +1,85 @@
+--- a/src/models/qwen4/qwen4_spec.cpp
++++ b/src/models/qwen4/qwen4_spec.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
++#include <cstdio>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -214,6 +216,24 @@
+         wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
+                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
+ 
++    // Aggregate at existing host synchronization points. No extra CUDA barriers.
++    using Clock = std::chrono::steady_clock;
++    struct Round {
++        int count = 0, accepted = 0, emitted = 0;
++        double draft_us = 0, verify_us = 0;
++    };
++    std::array<Round, k_max_decode_m> rounds{};
++    auto start = Clock::now();
++    auto mark = start;
++    const auto record = [&](int k, int accepted, int emitted, Clock::time_point end) {
++        auto& row = rounds[static_cast<std::size_t>(k)];
++        ++row.count;
++        row.accepted += accepted;
++        row.emitted += emitted;
++        row.draft_us += std::chrono::duration<double, std::micro>(mark - start).count();
++        row.verify_us += std::chrono::duration<double, std::micro>(end - mark).count();
++        start = end;
++    };
+     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                            next_draft_seed(), stream_.get());
+@@ -242,6 +262,7 @@
+                                                      static_cast<std::size_t>(k_draft)));
+         }
+ 
++        mark = Clock::now();
+         const int round_pos = pos;
+ 
+         if (k_draft == 0) {
+@@ -249,6 +270,7 @@
+             pos = round_pos + 1;
+             const int32_t next_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
+                                                        sampler, rng, hws, logits, constraint);
++            record(0, 0, 1, Clock::now());
+             if (constraint != nullptr) constraint->accept(next_tok);
+             ++stats.generated_tokens;
+             ++stats.rounds;
+@@ -302,6 +324,7 @@
+                                    stream_.get()));
+         cuda::sync_download(stream_.get());
+ 
++        const auto verified_at = Clock::now();
+         const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
+         const int32_t next_tok = state_->host_accept_pinned->next;
+ 
+@@ -321,6 +344,7 @@
+                 break;
+             }
+         }
++        record(k_draft, accepted, emit_n, verified_at);
+         stats.rounds += 1;
+         stats.accepted_tokens += accepted;
+         stats.generated_tokens += emit_n;
+@@ -364,7 +388,16 @@
+             stream_.get());
+     }
+ 
++    for (int k = 0; k < k_max_decode_m; ++k) {
++        const auto& row = rounds[static_cast<std::size_t>(k)];
++        if (row.count > 0) {
++            std::fprintf(stderr, "[rengine:round] k=%d n=%d accepted=%d emitted=%d "
++                         "draft_us=%.1f verify_us=%.1f\n", k, row.count, row.accepted,
++                         row.emitted, row.draft_us, row.verify_us);
++        }
++    }
++    std::fprintf(stderr, "[rengine:end] generated=%d\n", stats.generated_tokens);
+     return stats;
+ }
+ 
+ }  // namespace seppia::models::qwen4

@@ -25,8 +25,8 @@ def digest(item):
     return hashlib.sha256(item.encode("utf-8")).hexdigest()
 
 
-def measure(task, group, model, rep):
-    a = bench.ask(URL, model, task, "qwen")
+def measure(task, group, model, rep, url):
+    a = bench.ask(url, model, task, "qwen")
     u = a["usage"]
     return dict(
         id=task["id"],
@@ -44,13 +44,13 @@ def measure(task, group, model, rep):
     )
 
 
-def run(out, cases, repeats):
-    model = bench.model_id(URL, "qwen", None)
+def run(out, cases, repeats, url=URL):
+    model = bench.model_id(url, "qwen", None)
     with out.open("x", encoding="ascii") as f:
         for group, task in cases:
-            first = measure(task, group, model, -1)
+            first = measure(task, group, model, -1, url)
             for rep in range(repeats):
-                row = measure(task, group, model, rep)
+                row = measure(task, group, model, rep, url)
                 if row["answer"] != first["answer"]:
                     raise ValueError(f"not repeatable on {task['id']}")
                 f.write(bench.line(row))
@@ -106,10 +106,13 @@ def summary(rows, ref):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("label")
+    p.add_argument("--port", type=int, default=8098, help="local S4 port")
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--compare", type=Path)
     p.add_argument("--published", action="store_true")
     args = p.parse_args()
+    if not 1 <= args.port <= 65535:
+        p.error("invalid port")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.label) or not 1 <= args.repeats <= 20:
         p.error("invalid label or repeats")
     os.chdir(Path(__file__).resolve().parent)
@@ -118,7 +121,7 @@ def main():
     out = (Path("reports/3090") if args.published else bench.OUT) / (args.label + ".decode.jsonl")
     if not out.exists() and not args.published:
         out.parent.mkdir(exist_ok=True)
-        run(out, cases, args.repeats)
+        run(out, cases, args.repeats, f"http://127.0.0.1:{args.port}/v1")
     rows = bench.read(out)
     ref = bench.read(args.compare) if args.compare else None
     try:

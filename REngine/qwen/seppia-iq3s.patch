@@ -1,0 +1,48 @@
+--- a/src/kernels/moe/up.cu
++++ b/src/kernels/moe/up.cu
+@@ -116,6 +116,8 @@
+     float mn;
+ };
+ 
++#include "kernels/moe/re_iq3s.cuh"
++
+ template <weights::ExpertFormat k_fmt>
+ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* sw, int sb, int l8) {
+     DecodedHalfRow<k_fmt> dec{};
+@@ -288,6 +290,14 @@
+     const int l8 = lane & 7;
+     const uint64_t pol = l2::policy<E>();
+ 
++    auto decode = [&](int sb) {
++        if constexpr (k_fmt == weights::ExpertFormat::iq3_s) {
++            return REGrid::shared().decode(s_w[warp], sb, l8);
++        } else {
++            return decode_sb_lane<k_fmt>(s_w[warp], sb, l8);
++        }
++    };
++    if constexpr (k_fmt == weights::ExpertFormat::iq3_s) REGrid::shared().init();
+     pdl_wait();
+     if (warp == 0) {
+         auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
+@@ -396,8 +406,8 @@
+ 
+         cp_async_wait<0>();
+         __syncwarp();
+-        const DecodedHalfRow<k_fmt> ga = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+-        const DecodedHalfRow<k_fmt> gb = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        const DecodedHalfRow<k_fmt> ga = decode(sb_a);
++        const DecodedHalfRow<k_fmt> gb = decode(sb_b);
+         __syncwarp();
+         cp_async_row(ur);
+ 
+@@ -416,8 +426,8 @@
+ 
+         cp_async_wait<0>();
+         __syncwarp();
+-        const DecodedHalfRow<k_fmt> ua = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+-        const DecodedHalfRow<k_fmt> ub = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        const DecodedHalfRow<k_fmt> ua = decode(sb_a);
++        const DecodedHalfRow<k_fmt> ub = decode(sb_b);
+         __syncwarp();
+         const int next_base = base + stride;
+         const int next_task = (next_base < total_tasks) ? task_for_round(next_base) : total_tasks;
