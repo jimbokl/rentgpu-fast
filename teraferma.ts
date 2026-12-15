@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { EngineProfile } from "./generation.ts";
-import { RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
+import { metric, offersByCost, RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
 
 export const gpuModelSchema = z.enum(["rtx-3090", "rtx-4090", "rtx-5090"]);
 export type GpuModel = z.infer<typeof gpuModelSchema>;
@@ -49,6 +49,7 @@ function normalizeInstance(raw: z.infer<typeof instanceSchema>): Instance {
 const offerSchema = z.object({
   id: z.number().int().positive(), gpu: gpuModelSchema, num_gpus: z.literal(1), vram: z.number(),
   verified: z.boolean(), reliability: z.number(), disk: z.number(), cuda: z.coerce.number(),
+  mem_bw: metric, pcie: metric, ram: metric, cpu_cores: metric, cpu_ghz: metric, disk_bw: metric,
   price: z.number().positive(), disk_rub: z.number().nonnegative().nullish(), net_down: z.number().nullish(), traffic_rub: z.number().nonnegative().nullish(),
 });
 class TerafermaError extends RentalProviderError {
@@ -103,11 +104,12 @@ export function teraferma(token: string | undefined, signal: AbortSignal): Renta
         const diskHourly = extraDisk * diskRate;
         const hourly = offer.data.price + diskHourly;
         if (hourly > profile.hourlyCap) return [];
-        return [{ id, reliability, networkMbps: net_down, hourly, diskHourly, trafficRate, download: trafficRate * downloadGb }];
+        const { mem_bw, pcie, ram, cpu_cores, cpu_ghz, disk_bw } = offer.data;
+        const specs = { vramGiB: vram, memoryGBs: mem_bw, pcieGBs: pcie, ramGiB: ram,
+          cpuCores: cpu_cores, cpuGHz: cpu_ghz, diskMBs: disk_bw };
+        return [{ id, specs, reliability, networkMbps: net_down, hourly, diskHourly, trafficRate, download: trafficRate * downloadGb }];
       });
-      const expectedCost = (offer: (typeof offers)[number]) => offer.hourly * billedHours + offer.download;
-      offers.sort((a, b) => expectedCost(a) - expectedCost(b) || b.networkMbps - a.networkMbps || a.hourly - b.hourly || b.reliability - a.reliability);
-      return offers;
+      return offersByCost(offers, billedHours);
     },
     async start(offerId: number, disk = diskGb, restore = true) {
       const payload = await request("/instances", { offer_id: offerId, template, disk, ws_restore: restore });

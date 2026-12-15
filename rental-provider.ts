@@ -20,6 +20,9 @@ export const rentalPlanSchema = z.object({
   setupMinutes: z.number().int().nonnegative(),
   sessionsPerWeek: z.number().int().positive(),
   usdRub: z.number().positive().optional(),
+  hostPremiumPct: z.number().int().min(0).max(100).optional(),
+  stopAfterPlan: z.boolean().optional(),
+  maxRentalRub: z.number().positive().optional(),
 });
 export type RentalPlan = z.infer<typeof rentalPlanSchema>;
 export const defaultRentalPlan: RentalPlan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
@@ -46,8 +49,15 @@ export type Instance = {
   traffic?: number | null;
   access?: { ssh: SshEndpoint | null } | null;
 };
+// Optional measurements must not invalidate an otherwise usable catalog row.
+export const metric = z.number().positive().optional().catch(undefined);
+export const hostSpecsSchema = z.object({
+  vramGiB: z.number().positive(), memoryGBs: metric, pcieGBs: metric, ramGiB: metric,
+  powerW: metric, cpuCores: metric, cpuGHz: metric, diskMBs: metric,
+});
 export type Offer = {
   id: number;
+  specs: z.infer<typeof hostSpecsSchema>;
   reliability: number;
   networkMbps: number;
   hourly: number;
@@ -55,6 +65,49 @@ export type Offer = {
   trafficRate: number;
   download: number;
 };
+
+export const sessionCost = (offer: Offer, hours: number) => offer.hourly * hours + offer.download;
+
+export function spendingLimit(plan: RentalPlan, provider: RentalProviderId) {
+  if (plan.maxRentalRub === undefined) return Infinity;
+  return plan.maxRentalRub / (provider === "vast" ? plan.usdRub ?? defaultUsdRub : 1);
+}
+
+// Compare like GPUs in coarse bands. Tiny differences in reported clocks,
+// reserved VRAM or bandwidth should not outweigh the rest of the machine.
+function hostPriority({ specs: s, networkMbps, reliability }: Offer) {
+  return [
+    Math.round(s.vramGiB * 4), Number(reliability >= 0.98),
+    Math.round((s.memoryGBs ?? 0) / 25), Math.round((s.ramGiB ?? 0) / 4),
+    Math.round(s.pcieGBs ?? 0), Math.round((s.powerW ?? 0) / 25),
+    Math.floor(reliability * 100),
+    Math.floor(s.cpuCores ?? 0), Math.round((s.cpuGHz ?? 0) * 10),
+    Math.round((s.diskMBs ?? 0) / 100), Math.floor(networkMbps / 250),
+  ];
+}
+
+// Providers also serve price-only callers (e.g. isolated benchmarks).
+export function offersByCost(offers: Offer[], hours: number) {
+  return offers.sort((a, b) => sessionCost(a, hours) - sessionCost(b, hours)
+    || b.networkMbps - a.networkMbps || b.reliability - a.reliability || a.id - b.id);
+}
+
+export function selectHosts(offers: Offer[], hours: number, premiumPct = 0, balance = Infinity) {
+  // Cap the whole shortlist once, so a failed booking cannot compound the premium.
+  const minimum = offers.reduce((cost, offer) => Math.min(cost, sessionCost(offer, hours)), Infinity);
+  const ceiling = Math.max(minimum, Math.min(minimum * (1 + premiumPct / 100), balance));
+  const candidates = offers.filter(offer => sessionCost(offer, hours) <= ceiling + 1e-9);
+  const ranked = candidates.map(offer => ({ offer, priority: hostPriority(offer) }));
+  ranked.sort((a, b) => {
+    for (let i = 0; i < a.priority.length; i++) {
+      if (a.priority[i] !== b.priority[i]) return b.priority[i] - a.priority[i];
+    }
+    return sessionCost(a.offer, hours) - sessionCost(b.offer, hours)
+      || b.offer.networkMbps - a.offer.networkMbps || b.offer.reliability - a.offer.reliability
+      || a.offer.id - b.offer.id;
+  });
+  return { minimum, ceiling, ranked: ranked.map(item => item.offer) };
+}
 export type RentalCharges = { totalAmount: number; rentalAmount: number | null; trafficAmount: number | null };
 export type RentalProvider = {
   account(): Promise<{ verified: boolean; sshKeySet?: boolean; balance: number }>;

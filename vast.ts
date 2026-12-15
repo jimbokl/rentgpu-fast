@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { gpuModelSchema, gpuProfiles, template, type GpuModel } from "./teraferma.ts";
-import { RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
+import { metric, offersByCost, RentalProviderError, type Instance, type RentalProvider } from "./rental-provider.ts";
 
 const api = "https://console.vast.ai/api";
 const image = "vastai/base-image:cuda-12.8.1-auto";
@@ -11,6 +11,8 @@ const offerSchema = z.object({
   id: idSchema, gpu_name: z.string(), num_gpus: z.literal(1), gpu_ram: z.number(),
   verification: z.literal("verified"), rentable: z.literal(true), rented: z.literal(false),
   cpu_arch: z.literal("amd64"), reliability2: z.number(), disk_space: z.number(),
+  gpu_mem_bw: metric, pcie_bw: metric, cpu_ram: metric, gpu_max_power: metric,
+  cpu_cores_effective: metric, cpu_ghz: metric, disk_bw: metric,
   cuda_max_good: z.number(), inet_down: z.number(), inet_down_cost: z.number().nonnegative(),
   search: z.object({ totalHour: z.number().positive(), diskHour: z.number().nonnegative() }),
 });
@@ -158,10 +160,13 @@ export function vast(token: string | undefined, signal: AbortSignal, publicKeyPa
         const row = offerSchema.safeParse(raw).data;
         if (!row || gpuName(row.gpu_name) !== gpu || row.gpu_ram < (profile.vram - 1) * 1024
           || row.disk_space < disk || row.inet_down < minMbps || row.cuda_max_good < 12.8) return [];
-        return [{ id: row.id, reliability: row.reliability2, networkMbps: row.inet_down, hourly: row.search.totalHour,
+        const specs = { vramGiB: row.gpu_ram / 1024, memoryGBs: row.gpu_mem_bw, pcieGBs: row.pcie_bw,
+          ramGiB: row.cpu_ram && row.cpu_ram / 1024, powerW: row.gpu_max_power,
+          cpuCores: row.cpu_cores_effective, cpuGHz: row.cpu_ghz, diskMBs: row.disk_bw };
+        return [{ id: row.id, specs, reliability: row.reliability2, networkMbps: row.inet_down, hourly: row.search.totalHour,
           diskHourly: row.search.diskHour, trafficRate: row.inet_down_cost, download: row.inet_down_cost * downloadGb }];
       });
-      return offers.sort((a, b) => billedHours * (a.hourly - b.hourly) + a.download - b.download || b.networkMbps - a.networkMbps || b.reliability - a.reliability);
+      return offersByCost(offers, billedHours);
     },
     async start(offerId, disk, restore, label) {
       if (restore) throw new Error("Vast.ai запускается с чистым диском.");

@@ -258,6 +258,30 @@ test("continues after unchanged Seppia tool results and asks for a useful handof
   const persistent = await ask(history(8));
   assert.equal(persistent.tool_choice, "none");
   assert.match(persistent.messages.at(-1).content, /Report what you completed/);
+  const marked = (label, turns = 8) => history(turns).flatMap((item, index) =>
+    item.role === "tool" ? [item, label(index / 2)] : [item]);
+  const marker = step => ({ role: "user", name: "rengine_progress", content: JSON.stringify({ turn: "t1", step }) });
+  const repeated = marked(marker);
+  const stopped = await ask(repeated);
+  assert.equal(stopped.tool_choice, "none");
+  assert.deepEqual(stopped.messages.at(-1), repeated.at(-1));
+  assert.equal((await ask(repeated.slice(0, -1))).tool_choice, "none");
+  assert.deepEqual((await ask(repeated, "required")).messages, repeated);
+  const counters = marked(step => ({ role: "user", content: "Step: " + step }));
+  const hinted = await ask(counters);
+  assert.equal(hinted.tool_choice, "auto");
+  assert.match(hinted.messages.at(-2).content, /Continue the original task/);
+  for (const boundary of [
+    { role: "user", content: "Check job 42" },
+    { ...marker(4), content: '{"turn":"other","step":4}' },
+    marker(10),
+    { ...marker(4), content: "{" },
+  ]) {
+    const changed = marked(n => n === 5 ? boundary : marker(n));
+    assert.deepEqual((await ask(changed)).messages, changed);
+  }
+  const longer = history(4, ["one", "two", "three", "four"]);
+  assert.match((await ask(longer)).messages.at(-1).content, /Continue the original task/);
 });
 
 test("parses split UTF-8 SSE events and tracks GPU energy only between observed samples", () => {

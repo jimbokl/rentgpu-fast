@@ -1,10 +1,10 @@
 type ToolCall = { id: string; function?: { name?: string; arguments?: unknown } };
-type Message = { role?: string; content?: unknown; tool_calls?: ToolCall[]; tool_call_id?: string };
+type Message = { role?: string; name?: string; content?: unknown; tool_calls?: ToolCall[]; tool_call_id?: string };
 type Step = { assistant: number; signature: string };
 
 const replanAfter = 4;
 const summarizeAfter = 8;
-const periods = [1, 2];
+const periods = [1, 2, 3, 4];
 const maxSteps = summarizeAfter * Math.max(...periods);
 
 function canonical(value: unknown): string {
@@ -18,10 +18,39 @@ function argumentsValue(args: unknown): unknown {
   try { return JSON.parse(args); } catch { return args; }
 }
 
-function trailingSteps(messages: Message[]): Step[] {
+function progress(message: Message) {
+  if (message?.role !== "user") return;
+  const text = Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "text"
+    ? message.content[0].text : message.content;
+  if (typeof text !== "string" || text.length > 1024) return;
+  if (message.name === "rengine_progress") {
+    try {
+      const event = JSON.parse(text);
+      if (typeof event?.turn === "string" && event.turn.length > 0 && event.turn.length <= 128 &&
+          Number.isSafeInteger(event.step) && event.step >= 0 && Object.keys(event).length === 2)
+        return { turn: event.turn as string, step: event.step as number, marked: true };
+    } catch { /* Treat malformed markers as ordinary user input. */ }
+    return;
+  }
+  // An unmarked progress counter only permits a hint, never a forced handoff.
+  const counter = !message.name && /^(step|шаг)\s*[:#]\s*(\d{1,12})$/iu.exec(text.trim());
+  if (counter) return { turn: counter[1].toLowerCase(), step: Number(counter[2]), marked: false };
+}
+
+function trailingSteps(messages: Message[]) {
   const steps: Step[] = [];
   let end = messages.length;
+  let newer: ReturnType<typeof progress>;
+  let lastTool = -1;
   while (end > 0 && steps.length < maxSteps) {
+    if (messages[end - 1]?.role === "user") {
+      const mark = progress(messages[end - 1]);
+      if (!mark || (newer && (mark.turn !== newer.turn || mark.marked !== newer.marked || mark.step >= newer.step))) break;
+      newer = mark;
+      end--;
+    }
+    if (messages[end - 1]?.role !== "tool") break;
+    if (lastTool < 0) lastTool = end - 1;
     let assistant = end - 1;
     while (assistant >= 0 && messages[assistant]?.role === "tool") assistant--;
     const message = messages[assistant];
@@ -41,7 +70,7 @@ function trailingSteps(messages: Message[]): Step[] {
     for (const step of group) steps.push(step);
     end = assistant;
   }
-  return steps;
+  return { steps, lastTool, advisory: newer?.marked === false };
 }
 
 function repeats(steps: Step[], period: number, count: number) {
@@ -58,13 +87,13 @@ export function recoverToolLoop(body: unknown): unknown {
   if (!Array.isArray(request.tools) || !request.tools.length || (request.tool_choice != null && request.tool_choice !== "auto")
       || !Array.isArray(request.messages)) return body;
 
-  const last = request.messages.at(-1);
+  const { steps, lastTool, advisory } = trailingSteps(request.messages);
+  const last = request.messages[lastTool];
   if (last?.role !== "tool" || !(typeof last.content === "string" || Array.isArray(last.content))) return body;
-  const steps = trailingSteps(request.messages);
   const period = periods.find(value => repeats(steps, value, replanAfter));
   if (period === undefined) return body;
 
-  const summarize = repeats(steps, period, summarizeAfter);
+  const summarize = !advisory && repeats(steps, period, summarizeAfter);
   const notice = summarize
     ? "[RentGPU Fast] These tool calls still return the same results. Report what you completed, what remains blocked, and the next concrete action. Keep the original task in view."
     : "[RentGPU Fast] The same tool calls returned unchanged results several times. Continue the original task using a different action or materially different arguments. If waiting for a background job, use one bounded wait and then check its status.";
@@ -74,6 +103,6 @@ export function recoverToolLoop(body: unknown): unknown {
   return {
     ...request,
     ...(summarize && { tool_choice: "none" }),
-    messages: [...request.messages.slice(0, -1), { ...last, content }],
+    messages: request.messages.map((message, index) => index === lastTool ? { ...last, content } : message),
   };
 }

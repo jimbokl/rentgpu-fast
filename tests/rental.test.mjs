@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
+import { rentalPlanSchema, selectHosts } from "../rental-provider.ts";
+import { DatabaseSync } from "node:sqlite";
 
 let state;
 const execFile = () => { throw new Error("Use the mock promises implementation"); };
@@ -41,15 +43,19 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
     vastOffers: [96], vastOfferErrors: new Map(), vastMinMbps: 1000 };
   t.mock.method(Date, "now", () => state.now);
   const memory = new Map();
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
   let release;
   let service;
   let actions;
   let cli;
+  const schedules = new Map();
+  const notifications = [];
   const providers = [];
   const instance = () => ({ id: 33, status: state.providerStatus, billing: state.providerBilling,
     gpu: state.gpuModel, gpu_count: 1, template: "pytorch", workspace_ready: true,
-    specs: { net_down_mbps: 1470 }, access: { ssh: { host: "teraferma.io", user: "root", port: 2222 } },
-    cost_rub: 5, traffic_rub: 2,
+    specs: { net_down_mbps: state.actualMbps ?? 1470 }, access: { ssh: { host: "teraferma.io", user: "root", port: 2222 } },
+    cost_rub: state.freeStop ? 0 : state.rentalCost ?? 5, traffic_rub: state.freeStop ? 0 : 2,
   });
 
   t.mock.method(globalThis, "fetch", async (input, init) => {
@@ -95,12 +101,12 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
           if (state.vastCatalogError) return Response.json({}, { status: 503 });
           const query = JSON.parse(init.body);
           assert.equal(query.allocated_storage, 80);
-          assert.equal(query.gpu_name.eq, state.vastGpu ?? "RTX 4090");
+          if (!state.multiGpu) assert.equal(query.gpu_name.eq, state.vastGpu ?? "RTX 4090");
           assert.equal(query.inet_down.gte, state.vastMinMbps);
-          return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: state.vastGpu ?? "RTX 4090", num_gpus: 1, gpu_ram: 24564,
+          return Response.json({ offers: state.vastOffers.map(id => ({ id, gpu_name: query.gpu_name.eq, num_gpus: 1, gpu_ram: state.multiGpu ? 32768 : 24564,
             verification: "verified", rentable: true, rented: false, cpu_arch: "amd64", reliability2: 0.99,
             disk_space: 100, cuda_max_good: 12.8, inet_down: 1500, inet_down_cost: 0.01,
-            search: { totalHour: 0.45, diskHour: 0.03 } })) });
+            search: { totalHour: 0.45, diskHour: 0.03 }, ...state.vastSpecs?.[id] })) });
         }
         case "/api/v1/instances/": {
           const filter = JSON.parse(url.searchParams.get("select_filters") ?? "{}");
@@ -160,9 +166,17 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
 
   await plugin({ providers: { register(value) { providers.push(value); } },
     settings: { define: () => ({ get: async () => (apiToken ? { apiToken } : {}), onChange() {}, async experimental_set() {} }) },
-    storage: { kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
+    storage: { database: () => db, migrate: (handle, sql) => sql.forEach(s => handle.exec(s)),
+      kv: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value), delete: async key => memory.delete(key) } },
     rpc: { register(_contract, handlers) { actions = handlers; } }, cli: { register(command) { cli = command; } },
-    background: { service(_name, handlers) { service = handlers; } }, onDispose(handler) { release = handler; },
+    sdk: { plugins: { async callRpc({ pluginId, method, input, outputSchema }) {
+      notifications.push({ pluginId, method, input });
+      if (state.notifyError) throw new Error("push unavailable");
+      return outputSchema.parse({ ok: true, channels: state.notifyChannels ?? ["mobile"] });
+    } } },
+    background: { service(_name, handlers) { service = handlers; }, schedule(name, cron, run) {
+      schedules.set(name, { cron, run });
+    } }, onDispose(handler) { release = handler; },
   });
   const controller = new AbortController();
   const processing = service.start(controller.signal);
@@ -171,8 +185,215 @@ async function fixture(t, apiToken = "tf_live_mock_abcdefghijkl") {
   const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
   await flush();
   const tick = async (ms = 3500) => { state.now += ms; state.wake(); await flush(); };
-  return { actions, tick, memory, provider: providers[0], providers, cli };
+  return { actions, tick, memory, db, provider: providers[0], providers, cli, schedules, notifications };
 }
+
+test("price watch detects GPU-only thresholds on all profiles and groups six catalogs without renting", async t => {
+  const { actions, cli, schedules, notifications, memory } = await fixture(t, null);
+  const watch = schedules.get("gpu-price-alerts");
+  assert.equal(watch.cron, "0 * * * *");
+  const count = state.requests.length;
+  await watch.run();
+  assert.equal(state.requests.length, count);
+  assert.equal(actions.status().gpuWatch.enabled, false);
+  await actions.set_engine("seppia-dflash2");
+  await actions.set_plan({ workMinutes: 120, setupMinutes: 10, sessionsPerWeek: 5, usdRub: 100 });
+  state.multiGpu = true;
+  const card = { ...offer, gpu: "rtx-3090", price: 30, disk_rub: 0.033344, traffic_rub: 0.45 };
+  state.offers = [
+    { ...card, id: 21 }, { ...card, id: 22, price: 30.01, traffic_rub: 0 },
+    { ...card, id: 23, price: 20, verified: false }, { ...card, id: 24, price: 20, net_down: 500 },
+    { ...offer, price: 45, id: 25 }, { ...offer, gpu: "rtx-5090", vram: 32, price: 70, id: 26 },
+  ];
+  const before = actions.status();
+  const commands = [...state.commands];
+  const start = state.requests.length;
+  const after = await actions.set_gpu_watch(true);
+  assert.deepEqual({ ...after, gpuWatch: before.gpuWatch }, before);
+  const { latest, limits, channels } = after.gpuWatch;
+  assert.deepEqual(limits, { "rtx-3090": 30, "rtx-4090": 45, "rtx-5090": 70 });
+  assert.equal(latest.matches.length, 5);
+  assert.deepEqual(latest.failed, []);
+  const first = latest.matches.find(r => r.gpu === "rtx-3090");
+  assert.equal(first.offerId, 21);
+  assert.equal(first.hourlyRub.toFixed(2), "30.67");
+  assert.equal(first.sessionRub.toFixed(2), "80.70");
+  assert.equal(first.engine, "seppia-dflash2");
+  assert.ok(latest.matches.filter(row => row.gpu === "rtx-5090").every(row => row.engine === "strata"));
+  assert.deepEqual(channels, ["mobile"]);
+  assert.deepEqual(state.catalogGpu.sort(), ["rtx-3090", "rtx-4090", "rtx-5090"]);
+  assert.equal(state.requests.length - start, 6);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].pluginId, "push-notifications");
+  assert.equal(notifications[0].method, "notifications.send");
+  assert.match(notifications[0].input.body, /Тераферма 3090.+30.+80,7/);
+  assert.match(notifications[0].input.body, /5090 · Strata/);
+  assert.ok(notifications[0].input.body.length <= 180);
+  const snapshot = await cli.run(["alerts", "--json"], {});
+  assert.deepEqual(JSON.parse(snapshot.stdout), after.gpuWatch);
+  assert.equal(state.requests.length - start, 6);
+  assert.equal(memory.get("gpu-price-alerts-v1").sent.length, 5);
+  state.offers[0].id = 111;
+  await Promise.all([watch.run(), watch.run()]);
+  assert.equal(notifications.length, 1);
+  await actions.set_gpu_watch(false);
+  const stop = state.requests.length;
+  await watch.run();
+  assert.equal(state.requests.length, stop);
+  assert.equal(actions.status().gpuWatch.enabled, false);
+  assert.deepEqual(state.commands, commands);
+  assert.equal(state.startCount, 0);
+  assert.equal(state.vastLabel, null);
+  assert.equal(memory.has("managed-rental"), false);
+  assert.ok(state.requests.slice(start).every(([,path]) => ["/api/offers", "/api/v0/bundles/"].includes(path)));
+});
+
+test("price watch retries missed deliveries, suppresses churn and alerts again after a gap or real drop", async t => {
+  const { actions, schedules, notifications } = await fixture(t, null);
+  const run = schedules.get("gpu-price-alerts").run;
+  state.vastCatalogError = true;
+  state.offers = [{ ...offer, price: 45 }];
+  state.notifyChannels = [];
+  let status = (await actions.set_gpu_watch(true)).gpuWatch;
+  assert.equal(status.deliveryFailed, true);
+  assert.equal(status.lastSentAt, null);
+  assert.equal(status.latest.failed.length, 3);
+  assert.equal(status.latest.matches.length, 1);
+  state.notifyError = true;
+  await run();
+  assert.equal(actions.status().gpuWatch.deliveryFailed, true);
+  state.notifyError = false;
+  state.notifyChannels = ["web", "desktop"];
+  await run();
+  assert.equal(notifications.length, 3);
+  assert.deepEqual(actions.status().gpuWatch.channels, ["web", "desktop"]);
+  state.offers[0].price = 35;
+  state.now += 59 * 60000;
+  await run();
+  assert.equal(notifications.length, 3);
+  state.now += 60000;
+  await run();
+  assert.equal(notifications.length, 4);
+  state.now += 6 * 3600000;
+  await actions.set_plan({ workMinutes: 45, setupMinutes: 0, sessionsPerWeek: 1 });
+  await run();
+  assert.equal(notifications.length, 4);
+  state.offers = [];
+  await run();
+  state.offers = [offer];
+  await run();
+  assert.equal(notifications.length, 4);
+  state.offers = [];
+  for (let i = 0; i < 3; i++) { state.now += 300000; await run(); }
+  state.offers = [offer];
+  await run();
+  assert.equal(notifications.length, 5);
+});
+
+test("price watch ignores catalog outages, uses saved FX and does not alert from manual scans", async t => {
+  const { actions, schedules, notifications, cli } = await fixture(t, null);
+  state.multiGpu = true;
+  state.offers = [];
+  const plan = { workMinutes: 60, setupMinutes: 0, sessionsPerWeek: 1, usdRub: 200 };
+  await actions.set_plan(plan);
+  await actions.set_gpu_watch(true);
+  assert.equal(notifications.length, 0);
+  await actions.gpu_deals({ plan: { ...plan, usdRub: 50 } });
+  assert.equal(notifications.length, 0);
+  assert.equal(actions.gpu_price_history().lastAutoAt, null);
+  await schedules.get("gpu-price-alerts").run();
+  const calls = state.requests.length;
+  const report = JSON.parse((await cli.run(["prices", "--json"], {})).stdout);
+  assert.equal(report.series.length, 6);
+  assert.ok(report.series.every(row => row.checks === 1));
+  assert.ok(report.series.filter(row => row.provider === "vast").every(row => row.medianRub > 0));
+  assert.equal(actions.status().gpuWatch.latest.matches.length, 0);
+  assert.equal(state.requests.length, calls);
+  await actions.set_plan({ ...plan, usdRub: 50 });
+  const run = schedules.get("gpu-price-alerts").run;
+  await run();
+  assert.equal(notifications.length, 1);
+  assert.equal(actions.status().gpuWatch.latest.matches.length, 3);
+  state.vastCatalogError = true;
+  state.now += 7 * 3600000;
+  for (let i = 0; i < 4; i++) await run();
+  state.vastCatalogError = false;
+  await run();
+  assert.equal(notifications.length, 1);
+});
+
+test("GPU deals compare full session costs for compatible cards without credentials or plan changes", async t => {
+  const { actions, cli, memory } = await fixture(t, null);
+  await actions.set_engine("seppia-dflash2");
+  state.multiGpu = true;
+  const card = { ...offer, gpu: "rtx-3090", price: 30, disk_rub: 0.033344, traffic_rub: 0.45 };
+  state.offers = [
+    offer, { ...card, id: 72 }, { ...card, id: 73, price: 25, traffic_rub: 3 },
+    { ...card, id: 74, price: 40 }, { ...card, id: 75, price: 1, net_down: 900 },
+  ];
+  const original = actions.status();
+  const commands = [...state.commands];
+  const before = state.requests.length;
+  const plan = { workMinutes: 120, setupMinutes: 10, sessionsPerWeek: 5, usdRub: 100 };
+  const result = await actions.gpu_deals({ plan, dflash: true });
+  assert.deepEqual(result.unavailable, []);
+  assert.equal(result.deals.length, 4);
+  assert.deepEqual(state.catalogGpu.sort(), ["rtx-3090", "rtx-4090"]);
+  assert.deepEqual(state.requests.slice(before).sort(), [
+    ["GET", "/api/offers"], ["GET", "/api/offers"], ["POST", "/api/v0/bundles/"], ["POST", "/api/v0/bundles/"],
+  ]);
+  const first = result.deals[0];
+  assert.equal(first.offerId, 72);
+  assert.equal(first.count, 3);
+  assert.equal(first.sessionRub.toFixed(2), "80.70");
+  assert.equal(first.workHourRub, first.sessionRub / 2);
+  assert.equal(first.medianRub.toFixed(2), (first.sessionRub + 10 * 130 / 60).toFixed(2));
+  assert.ok(first.belowMedianPct > 10);
+  assert.equal(first.previousLowRub, null);
+  assert.equal(first.breakEven, null);
+  const other = result.deals.find(row => row.provider === "teraferma" && row.gpu === "rtx-4090");
+  assert.equal(other.breakEven.gpu, "rtx-3090");
+  assert.ok(other.breakEven.workMinutes > 0 && other.breakEven.workMinutes < plan.workMinutes);
+  const equalPrice = other.hourlyRub * (other.breakEven.workMinutes + plan.setupMinutes) / 60 + other.downloadRub;
+  assert.ok(Math.abs(equalPrice - first.sessionRub) < 1e-8);
+  assert.ok(result.deals.filter(row => row.provider === "vast").every(row => row.breakEven === null));
+  assert.equal(result.deals.at(-1).medianRub, null);
+  assert.deepEqual(actions.status(), original);
+  state.vastCatalogError = true;
+  const partial = await actions.gpu_deals({ plan, dflash: true });
+  assert.equal(partial.deals.length, 2);
+  assert.equal(partial.deals[0].previousLowRub, first.sessionRub);
+  assert.deepEqual(partial.unavailable.map(row => row.provider), ["vast", "vast"]);
+  state.offers[0] = { ...offer, traffic_rub: 4 };
+  const highTraffic = await actions.gpu_deals({ plan, dflash: true });
+  assert.equal(highTraffic.deals[1].breakEven.workMinutes, 0);
+  assert.match((await cli.run(["deals"], {})).stdout, /RTX 3090.+за сеанс/);
+  assert.deepEqual(JSON.parse((await cli.run(["deals", "--json"], {})).stdout).plan, original.plan);
+  assert.equal(memory.has("managed-rental"), false);
+  assert.equal(state.startCount, 0);
+  assert.equal(state.vastLabel, null);
+  assert.deepEqual(state.commands, commands);
+});
+
+test("GPU history compares like plans, applies the current exchange rate and expires after seven days", async t => {
+  const { actions, db } = await fixture(t, null);
+  await actions.set_engine("strata");
+  state.multiGpu = true;
+  state.offers = [];
+  const plan = { workMinutes: 60, setupMinutes: 0, sessionsPerWeek: 1, usdRub: 100 };
+  const scan = (changes = {}) => actions.gpu_deals({ plan: { ...plan, ...changes }, dflash: false });
+  const first = await scan();
+  assert.deepEqual(first.deals.map(d => d.gpu).sort(), ["rtx-3090", "rtx-4090", "rtx-5090"]);
+  assert.equal(first.unavailable.length, 3);
+  assert.ok(first.unavailable.every(d => d.problem.includes("Нет подходящих")));
+  const next = await scan({ usdRub: 80 });
+  assert.equal(next.deals[0].previousLowRub.toFixed(2), (first.deals[0].sessionRub * 0.8).toFixed(2));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM gpu_session_lows").get().n, 3);
+  assert.equal((await scan({ workMinutes: 90 })).deals[0].previousLowRub, null);
+  state.now += 7 * 86400000;
+  assert.equal((await scan()).deals[0].previousLowRub, null);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM gpu_session_lows").get().n, 9);
+});
 
 test("BB CLI reads the cached status and compares public catalogs without renting", async t => {
   const { actions, cli, memory } = await fixture(t);
@@ -407,6 +628,8 @@ test("quotes disk and transfer without renting, then checks live prices and bala
   const estimate = await actions.preflight(null);
   const downloadGb = 31.671330184;
   assert.deepEqual(estimate.offer, { id: 71, hourly: 47, diskHourly: 10, networkMbps: 1500,
+    specs: { vramGiB: 24, memoryGBs: undefined, pcieGBs: undefined, ramGiB: undefined,
+      cpuCores: undefined, cpuGHz: undefined, diskMBs: undefined }, reliability: 0.99, premium: 0,
     trafficRate: 0.5, downloadGb, download: downloadGb * 0.5, firstHour: 47 + downloadGb * 0.5, checkedAt: state.now,
     hourlyRub: 47, diskHourlyRub: 10, downloadRub: downloadGb * 0.5, firstHourRub: 47 + downloadGb * 0.5 });
   assert.match(estimate.problem, /63 ₽/);
@@ -456,6 +679,162 @@ test("compares public catalogs in rubles without account calls and keeps a quote
   assert.match(partial.quotes[1].problem, /Каталог временно недоступен/);
   assert.equal(actions.status().phase, "off");
   assert.equal(memory.has("managed-rental"), false);
+});
+
+test("hardware ranking respects the exact premium boundary and prefers memory over small speed differences", () => {
+  const plan = { workMinutes: 60, setupMinutes: 0, sessionsPerWeek: 1 };
+  for (const hostPremiumPct of [-1, 1.5, 101]) {
+    assert.equal(rentalPlanSchema.safeParse({ ...plan, hostPremiumPct }).success, false);
+  }
+  const cheap = { id: 1, hourly: 20, download: 0, reliability: 0.99, networkMbps: 5000,
+    specs: { vramGiB: 24, memoryGBs: 881, ramGiB: 32, pcieGBs: 12 } };
+  const highRam = { ...cheap, id: 2, hourly: 21, networkMbps: 1500,
+    specs: { ...cheap.specs, memoryGBs: 878, ramGiB: 64 } };
+  const fasterBus = { ...highRam, id: 3, specs: { ...highRam.specs, pcieGBs: 24 } };
+  const unreliable = { ...fasterBus, id: 4, reliability: 0.87 };
+  const over = { ...fasterBus, id: 5, hourly: 21.01, specs: { ...fasterBus.specs, vramGiB: 32 } };
+  const offers = [cheap, unreliable, highRam, over, fasterBus];
+  assert.deepEqual(selectHosts(offers, 1, 5).ranked.map(o => o.id), [3, 2, 1, 4]);
+  assert.deepEqual(selectHosts(offers, 1).ranked, [cheap]);
+  assert.deepEqual(selectHosts(offers, 1, 5, 20.99).ranked, [cheap]);
+  assert.deepEqual(selectHosts([], 1).ranked, []);
+});
+
+test("ranks Teraferma hardware within the session premium and rechecks balance and manual offers", async t => {
+  const { actions, memory } = await fixture(t);
+  state.balance = 300;
+  state.offers = [
+    { ...offer, net_down: 5000, mem_bw: 720, ram: 32, traffic_rub: 0 },
+    { ...offer, id: 72, mem_bw: 840, ram: 48, traffic_rub: 0, pcie: "unknown" },
+    { ...offer, id: 73, mem_bw: 880, ram: 64, pcie: 21, cpu_cores: 16, cpu_ghz: 4, disk_bw: 1300, price: 39, traffic_rub: 0 },
+    { ...offer, id: 74, mem_bw: 990, price: 34, traffic_rub: 1 },
+    { ...offer, id: 75, mem_bw: 1100, price: 38, num_gpus: 2 },
+  ];
+  assert.equal((await actions.preflight(null)).offer.id, 72);
+  await actions.set_plan({ workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5, hostPremiumPct: 5 });
+  const quote = await actions.preflight(null);
+  assert.equal(quote.offer.id, 73);
+  assert.equal(quote.offer.premium, 8);
+  assert.deepEqual(quote.offer.specs, { vramGiB: 24, memoryGBs: 880, pcieGBs: 21, ramGiB: 64,
+    cpuCores: 16, cpuGHz: 4, diskMBs: 1300 });
+  const comparison = await actions.compare_providers(null);
+  assert.equal(comparison.quotes[0].costs.sessionRub, quote.estimate.session);
+  assert.equal((await actions.preflight({ rebuild: true, preferOffer: 71 })).offer.id, 71);
+  state.balance = 190;
+  assert.equal((await actions.preflight(null)).offer.id, 72);
+  state.balance = 300;
+  state.offerId = 73;
+  await actions.start(null);
+  assert.equal(memory.get("managed-rental").offerId, 73);
+});
+
+test("Vast public quote and launch use GPU bandwidth and normalized per-instance RAM", async t => {
+  const { actions, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  state.vastOffers = [96, 97];
+  state.vastSpecs = {
+    96: { gpu_mem_bw: 760, inet_down: 5000 },
+    97: { gpu_mem_bw: 877.1, pcie_bw: 11, cpu_ram: 64512, gpu_max_power: 450,
+      cpu_cores: 64, cpu_cores_effective: 16, cpu_ghz: 3.6, disk_bw: 3304 },
+  };
+  const quote = await actions.preflight(null);
+  assert.equal(quote.offer.id, 97);
+  assert.deepEqual(quote.offer.specs, { vramGiB: 24564 / 1024, memoryGBs: 877.1, pcieGBs: 11,
+    ramGiB: 63, powerW: 450, cpuCores: 16, cpuGHz: 3.6, diskMBs: 3304 });
+  await actions.configure_vast("vast-mock-key-1234567");
+  await actions.start(null);
+  assert.equal(memory.get("managed-rental").offerId, 97);
+});
+
+test("a taken offer cannot raise the premium ceiling on the next attempt", async t => {
+  const { actions, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  await actions.set_plan({ workMinutes: 60, setupMinutes: 0, sessionsPerWeek: 1, hostPremiumPct: 5 });
+  state.vastOffers = [96, 97];
+  state.vastSpecs = { 97: { gpu_mem_bw: 900, search: { totalHour: 0.50, diskHour: 0.03 } } };
+  state.vastOfferErrors.set("/api/v0/asks/96/", { status: 404, body: { error: "invalid_args",
+    msg: "error 404/3603: no_such_ask Instance type by id 96 is not available." } });
+  const result = await actions.start(null);
+  assert.equal(result.phase, "off");
+  assert.ok(state.requests.some(([, path]) => path === "/api/v0/asks/96/"));
+  assert.ok(!state.requests.some(([, path]) => path === "/api/v0/asks/97/"));
+  assert.equal(memory.get("managed-rental"), null);
+});
+
+test("manual selection cannot bypass the premium at preflight or booking", async t => {
+  const { actions } = await fixture(t);
+  state.balance = 500;
+  state.offers = [{ ...offer, price: 40, traffic_rub: 0 }, { ...offer, id: 72, price: 50, traffic_rub: 0 }];
+  const plan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
+  for (const hostPremiumPct of [0, 5]) {
+    await actions.set_plan({ ...plan, hostPremiumPct });
+    const selection = { rebuild: true, preferOffer: 72 };
+    assert.match((await actions.preflight(selection)).problem, /превышает лимит/);
+    assert.match((await actions.start(selection)).message, /превышает лимит/);
+    assert.equal(state.startCount, 0);
+    assert.ok(!state.requests.some(([method, path]) => method === "POST" && path === "/api/instances"));
+  }
+});
+
+test("opt-in cutoff includes setup time and stops even during an active request", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_plan({ workMinutes: 2, setupMinutes: 1, sessionsPerWeek: 1, stopAfterPlan: true });
+  const status = await actions.start(null);
+  assert.equal(status.limitAt, state.now + 180000);
+  assert.equal(memory.get("managed-rental").limitAt, status.limitAt);
+  state.active = 1;
+  await tick(179000);
+  assert.equal(state.releases.length, 0);
+  await tick(1000);
+  assert.equal(state.releases.length, 1);
+  assert.equal(memory.get("managed-rental").stopping, "limit");
+});
+
+test("money guard rejects an over-budget session and honors actual charges", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  const plan = { workMinutes: 60, setupMinutes: 0, sessionsPerWeek: 1, maxRentalRub: 60 };
+  await actions.set_plan(plan);
+  assert.match((await actions.start(null)).message, /лимит расходов/);
+  assert.equal(state.startCount, 0);
+  await actions.set_plan({ ...plan, maxRentalRub: 70 });
+  await actions.start(null);
+  state.rentalCost = 69;
+  await tick();
+  assert.equal(memory.get("managed-rental").stopping, "limit");
+});
+
+test("Vast stores a dollar cutoff including one transfer at the selected exchange rate", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  await actions.set_provider("vast");
+  await actions.configure_vast("vast-mock-key-1234567");
+  const plan = { workMinutes: 30, setupMinutes: 0, sessionsPerWeek: 1, usdRub: 100, maxRentalRub: 50 };
+  await actions.set_plan(plan);
+  assert.match((await actions.preflight(null)).problem, /лимит расходов/);
+  await actions.set_plan({ ...plan, maxRentalRub: 60 });
+  const { limitAt } = await actions.start(null);
+  assert.equal(memory.get("managed-rental").spend.amount, 0.6);
+  assert.equal(limitAt, state.now + Math.floor((0.6 - 31.671330184 * 0.01) / 0.45 * 3600000));
+  await tick(limitAt - state.now);
+  assert.equal(state.vastDeletes, 1);
+});
+
+test("the free retry after a network failure keeps the original session ceiling", async t => {
+  const { actions, tick, memory } = await fixture(t);
+  state.providerBilling = false;
+  state.freeStop = true;
+  state.actualMbps = 200;
+  await actions.start(null);
+  await tick();
+  assert.equal(memory.get("managed-rental").stopping, "network");
+  state.providerStatus = "stopped";
+  state.created = false;
+  state.offers = [{ ...offer, id: 76, price: 42 }];
+  state.offerId = 76;
+  await tick();
+  assert.equal(actions.status().phase, "off");
+  assert.match(actions.status().message, /пределах исходной цены/);
+  assert.equal(state.startCount, 1);
 });
 
 test("ranks a two-hour sprint by total cost and uses the same saved plan at launch", async t => {
