@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
@@ -11,6 +12,15 @@ import { promisify } from "node:util";
 
 const shell = file => new URL(`../${file}`, import.meta.url);
 const options = { context: 65536, maxTokens: 4096 };
+
+// The developer's local inference server may already be listening on 8098.
+async function unusedPort() {
+  const listener = createServer();
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const port = String(listener.address().port);
+  await new Promise(resolve => listener.close(resolve));
+  return port;
+}
 
 async function sandbox(t, name) {
   const root = await mkdtemp(join(tmpdir(), `rentgpu-${name}-`));
@@ -207,7 +217,7 @@ test("Seppia passes the selected context and no draft model when DFlash2 is off"
   await writeFile(join(root, "stub", "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   await writeFile(join(root, "bin", "seppia"), '#!/bin/sh\nprintf "%s\\n" "$@" > captured.args\n', { mode: 0o755 });
   const path = await script("cloud/start-cloud.sh");
-  execFileSync("bash", [path, "8098", String(options.context), "off"], { env });
+  execFileSync("bash", [path, await unusedPort(), String(options.context), "off"], { env });
   let captured = "";
   for (let i = 0; i < 150 && !captured; i++) {
     captured = await readFile(join(root, "captured.args"), "utf8").catch(() => "");
@@ -228,12 +238,14 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
   await writeFile(join(root, ".ready"), "astra-s4\n");
   // Control memory availability even on macOS and small CI runners.
   const launcher = await readFile(path, "utf8");
-  await writeFile(path, launcher.replace("cache_headroom() {", "cache_headroom() { return 0;"));
+  await writeFile(path, launcher.replace("/proc/meminfo /proc/self/cgroup /sys/fs/cgroup", "meminfo groups controllers"));
+  await writeFile(join(root, "meminfo"), "MemAvailable: 8388608 kB\n");
+  await writeFile(join(root, "groups"), "0::/\n");
   await stub("stat", "echo tmpfs");
   await stub("mktemp", 'echo "$PWD/cache"');
   for (const context of [409600, 1048576]) {
     await stub("df", `printf 'header\\ntmpfs 0 0 ${context === 409600 ? 8000000 : 65536} 0 /dev/shm\\n'`);
-    execFileSync("bash", [path, "8098", String(context), "dflash2"], { env });
+    execFileSync("bash", [path, await unusedPort(), String(context), "dflash2"], { env });
     let captured = "";
     for (let i = 0; i < 150 && !captured.includes("--max-queue"); i++) {
       await sleep(20);
@@ -250,6 +262,33 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
       assert.match(captured, /--kv-disk\noff/);
     }
   }
+});
+
+test("Astra sizes tmpfs KV against free space, available RAM and parent cgroups", async t => {
+  const { root } = await sandbox(t, "cache");
+  const launcher = await readFile(shell("cloud/start-cloud.sh"), "utf8");
+  const policy = launcher.slice(launcher.indexOf("cache_budget_gib()"), launcher.indexOf("if grep -qx astra-s4"));
+  const budget = shmGiB => execFileSync("bash", ["-c",
+    policy.replace("/proc/meminfo /proc/self/cgroup /sys/fs/cgroup", "meminfo groups controllers")
+      + `cache_budget_gib ${shmGiB * 1024 ** 2} || echo off`], { cwd: root, encoding: "utf8" }).trim();
+  await writeFile(join(root, "meminfo"), "MemAvailable: 67108864 kB\n");
+  await writeFile(join(root, "groups"), "0::/service/job\n");
+  const base = join(root, "controllers");
+  await mkdir(join(base, "service/job"), { recursive: true });
+  await writeFile(join(base, "memory.max"), "max");
+  assert.equal(budget(64), "16");
+  assert.equal(budget(11), "10");
+  assert.equal(budget(4), "off");
+  const gib = 1024 ** 3;
+  await writeFile(join(base, "service/memory.max"), String(24 * gib));
+  assert.equal(budget(64), "off");
+  await writeFile(join(base, "service/memory.current"), String(6 * gib));
+  assert.equal(budget(64), "9");
+  await writeFile(join(root, "groups"), "4:cpu:/\n5:memory:/job\n");
+  await mkdir(join(base, "memory"));
+  await writeFile(join(base, "memory/memory.limit_in_bytes"), String(10 * gib));
+  await writeFile(join(base, "memory/memory.usage_in_bytes"), String(3 * gib));
+  assert.equal(budget(64), "off");
 });
 
 test("Strata streams KV at 1M, starts without a draft pack and records a crashed control process", async t => {
@@ -334,7 +373,6 @@ test("Rosetta registers a separate Pi provider and leaves Qwen clients unchanged
 });
 
 test("Seppia waits for the previous listener on the selected port and only starts once", async t => {
-  const { createServer } = await import("node:net");
   const { root, env, script, stub } = await sandbox(t, "seppia-wait");
   const listener = createServer();
   await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));

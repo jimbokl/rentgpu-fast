@@ -26,6 +26,12 @@ Use **План спринтов** to set work time, setup time, and sessions per
 
 Before adding account credentials, click **Сравнить провайдеров** to compare Teraferma and Vast.ai offers in rubles. Set your effective exchange rate, including funding fees, in **План спринтов**. The terminal equivalent is `bb plugin rpc call tera-qwen-slot compare_providers --json`.
 
+**Host selection.** The optional **Доплата за хост** setting (`hostPremiumPct`, 0–100) defaults to zero. At 0% the plugin ranks hosts tied for the cheapest planned session for your GPU and provider. At 5%, a $2 minimum allows up to $2.10 including disk and download. The premium is limited to the available session balance. The plugin checks the catalog again at launch.
+
+Within this range the plugin prioritizes VRAM capacity, favors reliability of at least 98%, and compares memory bandwidth, host RAM, PCIe, available power ratings, CPU, storage and network. Similar readings are grouped. **Проверить цену** shows advertised specs and the added cost. Actual throughput and CUDA pinning capacity depend on the machine.
+
+Cloud Seppia S4 now budgets 4–16 GiB for KV snapshots in tmpfs, leaving at least 1 GiB in `/dev/shm` and half the available RAM after accounting for cgroup limits. If memory is tight or unavailable to inspect, the engine manages host parking automatically. Context length is independent of this budget.
+
 The Vast.ai public catalog quotes in USD without an API key. The stop button deletes the instance created by RentGPU Fast and its temporary disk. We verified a paid RTX 4090 launch, a streamed response through the BB endpoint with Strata at 200K, and confirmed instance deletion. [GPU acceptance](benchmarks/ACCEPTANCE.md) · [Vast.ai API](https://vast.ai/developers/api)
 
 To use **Microsoft Freehand · RentGPU Fast**, run `./install-freehand.sh` with `uv` installed. For **OpenCode · RentGPU Fast**, run `./install-opencode.sh`. Select the harness from the provider and model picker in a new BB chat. Both harnesses connect to the same loopback endpoint via ACP. [Freehand ACP](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md) · [OpenCode ACP](https://opencode.ai/docs/cli/acp/)

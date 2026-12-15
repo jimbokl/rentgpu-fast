@@ -48,6 +48,22 @@ function durationLabel(minutes: number) {
   return hours && remainder ? `${hours} ч ${remainder} мин` : hours ? `${hours} ч` : `${remainder} мин`;
 }
 
+function HostSummary({ offer }: { offer: NonNullable<Preflight["offer"]> }) {
+  const s = offer.specs;
+  const details = [
+    `VRAM ${money.format(s.vramGiB)} ГиБ`,
+    s.memoryGBs && `${money.format(s.memoryGBs)} ГБ/с`,
+    s.pcieGBs && `PCIe ${money.format(s.pcieGBs)} ГБ/с`,
+    s.ramGiB && `RAM ${money.format(s.ramGiB)} ГиБ`,
+    s.powerW && `до ${tokens.format(s.powerW)} Вт`,
+    s.cpuCores && `CPU ${money.format(s.cpuCores)} ядер`,
+    s.cpuGHz && `${money.format(s.cpuGHz)} ГГц`,
+    s.diskMBs && `диск ${tokens.format(s.diskMBs)} МБ/с`,
+    `надёжность ${money.format(offer.reliability * 100)}%`,
+  ];
+  return <p className="mt-1 text-muted-foreground">По каталогу · {details.filter(Boolean).join(" · ")}</p>;
+}
+
 function ProviderComparison({ comparison }: { comparison: Comparison }) {
   const { gpuModel, minMbps, plan, usdRub, quotes, checkedAt } = comparison;
   const format = (value: number) => currencyFormats.RUB.format(value);
@@ -150,7 +166,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       if (draftPlan && (action === "set_plan" || action === "preflight" || action === "compare_providers" || action === "start")) {
         const checked = rentalPlanSchema.safeParse(draftPlan);
         if (!checked.success) {
-          setError("Проверьте время работы и подготовки, число спринтов и курс доллара.");
+          setError("Проверьте время, число спринтов, курс и доплату за хост от 0 до 100%.");
           return;
         }
         clearQuotes();
@@ -375,7 +391,14 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
                 clearQuotes();
               }} />
             </label>
+            <label>Доплата за хост, до %
+              <input className={control} type="number" min="0" max="100" step="1" value={plan.hostPremiumPct ?? 0} required disabled={Boolean(busy)} onChange={event => {
+                setDraftPlan({ ...plan, hostPremiumPct: Number(event.target.value) });
+                clearQuotes();
+              }} />
+            </label>
           </div>
+          <p className="mt-2 text-xs text-muted-foreground">При 0% выбираем лучший хост по минимальной цене спринта. Увеличьте лимит, чтобы учесть более дорогие варианты с быстрой памятью и PCIe.</p>
           <p className="mt-2 text-xs text-muted-foreground">План используется при подборе и расчёте цены. Остановка управляется отдельно.</p>
           <div className="mt-3 flex gap-2">
             <button type="submit" className={button} disabled={!draftPlan || Boolean(busy)}>Сохранить план</button>
@@ -400,6 +423,8 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         </>}
         <p className="mt-1 text-muted-foreground">Первый час и загрузка весов ≈ {formatMoney.format(preflight.offer.firstHour)}</p>
         <p className="mt-1 text-muted-foreground">{formatMoney.format(preflight.offer.hourly)}/ч с диском · {formatMoney.format(preflight.offer.download)} за {money.format(preflight.offer.downloadGb)} ГБ</p>
+        <HostSummary offer={preflight.offer} />
+        {preflight.offer.premium > 1e-9 && <p className="mt-1">Доплата за хост включена · +{formatMoney.format(preflight.offer.premium)} за спринт</p>}
         <p className="mt-1 text-muted-foreground">{tokens.format(preflight.offer.networkMbps)} Мбит/с · проверено в {new Date(preflight.offer.checkedAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</p>
       </>}
       <p className={preflight.offer ? "mt-2" : undefined}>{preflight.problem ?? (preflight.estimate?.coversSession === false

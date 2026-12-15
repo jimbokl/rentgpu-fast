@@ -30,18 +30,44 @@ log="$root/logs/serve.log"
 umask 077
 unset ASTRA_CACHE_DIR
 kv=(--kv-disk off)
-cache_headroom() {
-    local limit used pair
-    for pair in "memory.max memory.current" "memory/memory.limit_in_bytes memory/memory.usage_in_bytes"; do
-        read -r limit used <<< "$pair"
-        [[ -r /sys/fs/cgroup/$limit && -r /sys/fs/cgroup/$used ]] || continue
-        limit=$(<"/sys/fs/cgroup/$limit")
-        used=$(<"/sys/fs/cgroup/$used")
-        if [[ "$limit" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]]; then
-            (( limit - used >= 8 * 1024**3 )) || return 1
-        fi
-    done
-    awk '/^MemAvailable:/ {exit ($2 < 8388608)}' /proc/meminfo
+cache_budget_gib() {
+    python3 - "$1" /proc/meminfo /proc/self/cgroup /sys/fs/cgroup <<'PYTHON'
+from pathlib import Path
+import sys
+
+gib = 1024 ** 3
+shm = int(sys.argv[1]) * 1024
+meminfo, membership, root = map(Path, sys.argv[2:])
+try:
+    available = next(int(line.split()[1]) * 1024 for line in meminfo.read_text().splitlines()
+                     if line.startswith("MemAvailable:"))
+    for line in membership.read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if not controllers:
+            base, limit, usage = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):
+            base, limit, usage = root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"
+        else:
+            continue
+        # A container can expose the mount root or a nested service limit.
+        directory = base
+        for component in ("", *Path(path).parts[1:]):
+            if component == "..":
+                continue
+            directory /= component
+            if not (directory / limit).exists():
+                continue
+            value = (directory / limit).read_text().strip()
+            if value != "max":
+                available = min(available, int(value) - int((directory / usage).read_text()))
+except (OSError, ValueError, IndexError, StopIteration):
+    sys.exit(1)
+# Keep half of available RAM for the engine and a spare GiB on tmpfs.
+budget = min(16, shm // gib - 1, available // (2 * gib))
+if budget < 4:
+    sys.exit(1)
+print(budget)
+PYTHON
 }
 if grep -qx astra-s4 .ready; then
     # Keep snapshots in a private tmpfs directory, never in the rented volume.
@@ -49,9 +75,10 @@ if grep -qx astra-s4 .ready; then
     free_kib=$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || true)
     if [[ $(stat -f -c %T /dev/shm 2>/dev/null || true) == tmpfs &&
           "$free_kib" =~ ^[0-9]+$ && "$free_kib" -ge 5242880 ]] &&
-          cache_headroom && cache=$(mktemp -d /dev/shm/astra-kv.XXXXXXXX); then
-        kv=(--kv-host-budget off --kv-disk "$cache" --kv-disk-budget 4gb)
+          budget=$(cache_budget_gib "$free_kib") && cache=$(mktemp -d /dev/shm/astra-kv.XXXXXXXX); then
+        kv=(--kv-host-budget off --kv-disk "$cache" --kv-disk-budget "${budget}gb")
         export ASTRA_CACHE_DIR="$cache"
+        printf 'Astra S4: tmpfs KV budget %s GiB\n' "$budget" >> "$log"
     else
         printf 'Astra S4: using automatic host KV parking (limited shared memory)\n' >> "$log"
     fi
