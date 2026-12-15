@@ -11,9 +11,12 @@ import { agentLimitSchema, contextWindows, defaultAgentLimit, defaultGeneration,
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
 import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySchema, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
-import { defaultProvider, defaultRentalPlan, defaultUsdRub, hostSpecsSchema, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, selectHosts, sessionCost, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
+import { defaultProvider, defaultRentalPlan, defaultUsdRub, hostSpecsSchema, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, selectHosts, sessionCost, spendingLimit, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
 import { vast } from "./vast.ts";
 import { rentalCli } from "./rental-cli.ts";
+import { dealScanner, dealsSchema, estimateSprint } from "./gpu-deals.ts";
+import { createGpuWatch, watchSchema } from "./gpu-watch.ts";
+import { openPriceHistory, priceReportSchema } from "./gpu-price-history.ts";
 
 const run = promisify(execFile);
 const legacyEndpoint = { host: "teraferma.io", user: "root" } as const;
@@ -82,15 +85,18 @@ const rentalSchema = z.object({
   idleDisabled: z.boolean().optional(), stopping: z.enum(["manual", "idle", "network", "limit"]).optional(),
   offerId: z.number().int().positive().optional(), retriedNetwork: z.literal(true).optional(), engine: engineSchema.optional(), failure: z.string().optional(),
   sessionCeiling: z.number().positive().optional(),
+  limitAt: z.number().optional(),
+  spend: z.object({ amount: z.number().positive(), hourly: z.number().positive(), download: z.number().nonnegative() }).optional(),
   generation: generationSchema.optional(), gpuModel: gpuModelSchema.optional(), stopAttemptedAt: z.number().optional(),
   provider: providerSchema.optional(), label: z.string().optional(), cancelPending: z.boolean().optional(),
   benchmark: benchmarkLeaseSchema.optional(),
 });
 type Rental = z.infer<typeof rentalSchema>;
 const rebuildSchema = z.object({ rebuild: z.literal(true), engine: engineSchema.optional(), preferOffer: z.number().int().positive().optional(), minMbps: z.number().int().positive().optional() });
-type StartOptions = z.infer<typeof rebuildSchema> & { benchmark?: z.infer<typeof benchmarkPlanSchema>; sessionCeiling?: number };
+type StartOptions = z.infer<typeof rebuildSchema> & { benchmark?: z.infer<typeof benchmarkPlanSchema>; sessionCeiling?: number; limitAt?: number };
 const preflightOptions = rebuildSchema.extend({ dflash: z.boolean().optional() });
 const comparisonOptions = preflightOptions.pick({ dflash: true, minMbps: true });
+const dealOptions = comparisonOptions.pick({ dflash: true }).extend({ plan: rentalPlanSchema.optional() });
 const comparisonSchema = z.object({
   gpuModel: gpuModelSchema, plan: rentalPlanSchema, usdRub: z.number().positive(), minMbps: z.number().int().positive(),
   checkedAt: z.number(),
@@ -135,6 +141,7 @@ const receiptSchema = z.object({
 });
 type Receipt = z.infer<typeof receiptSchema>;
 const statusSchema = z.object({
+  gpuWatch: watchSchema,
   configured: z.boolean(), invalidToken: z.boolean(), ready: z.boolean(), active: z.number(),
   engine: engineSchema.nullable(), selectedEngine: engineSchema, canUseStrata: z.boolean(), metrics: metricsSchema.nullable(), gpuModel: gpuModelSchema,
   provider: providerSchema, currency: z.enum(["RUB", "USD"]), plan: rentalPlanSchema,
@@ -147,6 +154,7 @@ const statusSchema = z.object({
   balanceRub: z.number().nullable(), balanceCheckedAt: z.number().nullable(), balanceUnavailable: z.boolean(),
   hourlyAmount: z.number().nullable(), costAmount: z.number().nullable(), trafficAmount: z.number().nullable(), balanceAmount: z.number().nullable(),
   billingAt: z.number().nullable(), billing: z.boolean().nullable(), deadline: z.number().nullable(), idleAt: z.number().nullable(), idleDisabled: z.boolean(),
+  limitAt: z.number().nullable(),
   message: z.string().nullable(), lastStop: z.enum(["manual", "idle"]).nullable(),
   lastReceipt: receiptSchema.nullable(),
   dashboard: z.string(), tokenSettings: z.string(),
@@ -166,6 +174,9 @@ export const rpcContract = defineRpcContract({
   generation: { input: generationSchema, output: statusSchema },
   preflight: { input: z.null().or(preflightOptions), output: preflightSchema },
   compare_providers: { input: z.null().or(comparisonOptions), output: comparisonSchema },
+  gpu_deals: { input: z.null().or(dealOptions), output: dealsSchema },
+  set_gpu_watch: { input: z.boolean(), output: statusSchema },
+  gpu_price_history: { input: z.null(), output: priceReportSchema },
   start: { input: z.null().or(rebuildSchema), output: statusSchema },
   start_benchmark: { input: benchmarkPlanSchema, output: statusSchema },
   benchmark_access: { input: z.null(), output: z.object({ id: z.number().int().positive().nullable(),
@@ -211,11 +222,6 @@ async function ready(context: number, signal: AbortSignal, requireDflash: boolea
 const matching = (srv: Instance) => srv.status !== "stopped" && gpuModelSchema.safeParse(srv.gpu).success && srv.gpu_count === 1 && srv.template === template;
 const describe = (error: unknown) => error instanceof Error ? error.message : "Провайдер аренды недоступен.";
 const authError = (error: unknown) => error instanceof RentalProviderError && [401, 403].includes(error.status);
-
-function estimateSprint(billedHours: number, sessionsPerWeek: number, hourly: number, download: number) {
-  const session = billedHours * hourly + download;
-  return { session, month: session * sessionsPerWeek * 52 / 12 };
-}
 
 export default async function plugin(bb: BbPluginApi) {
   bb.providers.register({
@@ -508,6 +514,7 @@ export default async function plugin(bb: BbPluginApi) {
       ? download.bytesPerSecond : null;
     return {
       configured: Boolean(token()), invalidToken, ready: isReady, active: activity.active, provider: providerId(), currency, plan,
+      gpuWatch: gpuWatch.status(),
       engine: rental && !rental.benchmark ? rental.engine ?? "strata" : null, selectedEngine, canUseStrata, metrics: rental?.engine === rosettaProfile ? proxy.llamaMetrics() : metrics,
       gpuModel: rental ? rental.gpuModel ?? defaultGpu : selectedGpu,
       generation: rental ? rental.generation ?? defaultGeneration : selectedGeneration(), nextContext: selectedGeneration().context, agentLimit: (rental?.engine ?? selectedEngine) === rosettaProfile ? 1 : agentLimit,
@@ -524,6 +531,7 @@ export default async function plugin(bb: BbPluginApi) {
       trafficAmount: displayedInstance?.traffic ?? null, balanceAmount,
       balanceCheckedAt: invalidToken ? null : balance?.checkedAt ?? null, balanceUnavailable,
       billing: instance?.billing ?? null, billingAt, deadline: rental?.benchmark?.stopAt ?? (billingAt === null ? null : billingAt + hour),
+      limitAt: rental?.limitAt ?? null,
       idleAt: rental && !rental.stopping && !rental.idleDisabled && activity.active === 0 && activity.lastActivity !== null ? activity.lastActivity + idle : null,
       idleDisabled: rental?.idleDisabled === true,
       message: rental?.failure ?? message ?? setupMessage ?? (instance?.note === "Сервер готов" && !isReady ? null : instance?.note) ?? instance?.stage_note ?? null, lastStop,
@@ -706,7 +714,8 @@ export default async function plugin(bb: BbPluginApi) {
       legacyId = null;
     }
     if (!rental) return;
-    if (rental.benchmark && Date.now() >= rental.benchmark.stopAt && canStop()) await requestStop("limit");
+    const deadline = rental.benchmark?.stopAt ?? rental.limitAt;
+    if (deadline !== undefined && Date.now() >= deadline && canStop()) await requestStop("limit");
     if (!rental) return;
     if (!rental.id) {
       const active = (await client.list(rental.label)).filter(srv => rental?.provider === "vast" || matching(srv) && srv.gpu === (rental?.gpuModel ?? defaultGpu));
@@ -737,6 +746,7 @@ export default async function plugin(bb: BbPluginApi) {
         && stopped.cost === 0 && stopped.traffic === 0 ? rental.offerId : undefined;
       const minMbps = rental.minMbps;
       const sessionCeiling = rental.sessionCeiling;
+      const limitAt = rental.limitAt;
       const engine = rental.engine;
       const retryGpu = rental.gpuModel ?? defaultGpu;
       const previousGeneration = rental.generation ?? defaultGeneration;
@@ -759,7 +769,7 @@ export default async function plugin(bb: BbPluginApi) {
       else void refreshBalance(true);
       if (retryOffer !== undefined) {
         try {
-          await start({ rebuild: true, minMbps, engine, sessionCeiling }, retryOffer, previousGeneration, retryGpu);
+          await start({ rebuild: true, minMbps, engine, sessionCeiling, limitAt }, retryOffer, previousGeneration, retryGpu);
           message = `Тераферма выдала медленную машину. Проверяем следующее предложение ${gpuProfiles[retryGpu].label}.`;
         } catch (error) {
           handleError(error);
@@ -780,6 +790,19 @@ export default async function plugin(bb: BbPluginApi) {
     if (rental.stopping) {
       if (!["stopping", "saving", "stopped"].includes(instance.status)) await sendStop(rental);
       return;
+    }
+    if (rental.spend) {
+      // Include at least the quoted cold download. Some providers only report
+      // charges after termination, so always retain a local time-based cutoff.
+      const { amount, hourly, download } = rental.spend;
+      const traffic = Math.max(download, instance.traffic ?? 0);
+      const rate = Math.max(hourly, instance.hourly ?? 0);
+      const cutoff = rental.requestedAt + Math.floor((amount - traffic) / rate * hour);
+      if ((instance.cost ?? 0) + traffic >= amount || Date.now() >= cutoff) {
+        await requestStop("limit");
+        return;
+      }
+      if (cutoff < (rental.limitAt ?? Infinity)) await store({ ...rental, limitAt: cutoff });
     }
     if (!rental.verified && ((instance.gpu && instance.gpu !== (rental.gpuModel ?? defaultGpu)) || instance.gpu_count != null && instance.gpu_count !== 1)) {
       setupFailure = `Параметры выданной GPU отличаются от заказа на одну ${gpuProfiles[rental.gpuModel ?? defaultGpu].label}. Аренда останавливается.`;
@@ -839,6 +862,22 @@ export default async function plugin(bb: BbPluginApi) {
   };
   settings.onChange(value => { updateCredentials(value); void refreshBalance(); poll(); });
 
+  const prices = await openPriceHistory(bb.storage);
+  const scanDeals = dealScanner((provider, gpu, disk, minMbps, gb, hours) =>
+    clientFor(provider).compatibleOffers(gpu, disk, minMbps, gb, hours), prices);
+  const priceProfile = () => ({
+    engine: selectedEngine, plan, minMbps: defaultMinMbps,
+    downloadGb: (engine: EngineProfile) => downloadSize(engine, generationFor(engine, generation)),
+  });
+  const gpuWatch = await createGpuWatch(bb, scanDeals, priceProfile, abort.signal);
+  const priceHistory = () => prices.report(priceProfile());
+
+  function gpuDeals(options: z.infer<typeof dealOptions> | null) {
+    const model = generationFor(selectedEngine, { ...generation, dflash: options?.dflash ?? generation.dflash });
+    return scanDeals({ engine: selectedEngine, plan: options?.plan ?? plan, minMbps: defaultMinMbps,
+      downloadGb: downloadSize(selectedEngine, model) });
+  }
+
   async function compareProviders(options: z.infer<typeof comparisonOptions> | null) {
     const currentPlan = plan;
     const gpuModel = selectedGpu;
@@ -850,7 +889,10 @@ export default async function plugin(bb: BbPluginApi) {
     const quotes = await Promise.all(providerSchema.options.map(async provider => {
       try {
         const catalog = await clientFor(provider).compatibleOffers(gpuModel, diskGb, minMbps, downloadGb, billedHours);
-        const [offer] = selectHosts(catalog, billedHours, currentPlan.hostPremiumPct).ranked;
+        const cap = spendingLimit(currentPlan, provider);
+        const [offer] = selectHosts(catalog.filter(o => sessionCost(o, billedHours) <= cap + 1e-9),
+          billedHours, currentPlan.hostPremiumPct).ranked;
+        if (!offer && catalog.length) return { provider, costs: null, problem: "Спринт превышает лимит расходов." };
         if (!offer) return { provider, costs: null, problem: "Свободных машин под этот профиль нет." };
         const rate = providerProfiles[provider].currency === "RUB" ? 1 : usdRub;
         const hourlyRub = offer.hourly * rate;
@@ -892,9 +934,11 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     if (providerId() === "vast" ? existing.length > 0 : existing.some(matching)) throw new Error("В кабинете уже есть аренда RentGPU Fast или совместимой GPU. Проверьте её перед новым запуском.");
     if (account && (!account.verified || !(sshKeySet ?? account.sshKeySet))) throw new Error(`Проверьте SSH-ключ в настройках ${profile().name}.`);
+    const cap = benchmark ? Infinity : spendingLimit(currentPlan, providerId());
     const offers = catalog.filter(offer => offer.id !== excludedOffer
-      && (options?.sessionCeiling === undefined || sessionCost(offer, billedHours) <= options.sessionCeiling + 1e-9));
+      && sessionCost(offer, billedHours) <= Math.min(cap, options?.sessionCeiling ?? Infinity) + 1e-9);
     if (!offers.length && options?.sessionCeiling !== undefined) throw new Error("Нет другой машины в пределах исходной цены спринта с доплатой.");
+    if (!offers.length && catalog.length) throw new Error("Спринт превышает лимит расходов. Сократите время или выберите другую GPU.");
     const rubles = profile().currency === "RUB";
     const rateLimit = rubles ? ` до ${hardware.hourlyCap} ₽/ч` : "";
     if (!offers.length) throw new Error(`Свободной ${hardware.label} от ${minMbps} Мбит/с${rateLimit} с указанными тарифами сейчас нет.`);
@@ -904,7 +948,8 @@ export default async function plugin(bb: BbPluginApi) {
     const selection = selectHosts(eligible, billedHours, currentPlan.hostPremiumPct, account?.balance);
     // Benchmark retries already have a separate, explicit hard budget.
     const ranked = benchmark ? eligible : selection.ranked;
-    const preferred = !publicQuote && eligible.find(offer => offer.id === options?.preferOffer);
+    const preferred = ranked.find(offer => offer.id === options?.preferOffer);
+    if (options?.preferOffer && !preferred) throw new Error("Выбранный хост недоступен или превышает лимит цены, доплаты либо баланса.");
     const affordable = preferred ? [preferred, ...ranked.filter(offer => offer !== preferred)] : ranked;
     const best = affordable[0] ?? offers.reduce((lowest, offer) => costForFirstHour(offer) < costForFirstHour(lowest) ? offer : lowest);
     const firstHour = costForFirstHour(best);
@@ -913,7 +958,7 @@ export default async function plugin(bb: BbPluginApi) {
     const problem = publicQuote ? `Котировка из каталога. Подключите аккаунт ${profile().name} перед запуском.`
       : affordable.length ? null : benchmark ? "В пределах бюджета замера сейчас нет подходящей машины."
         : `Для часа аренды и загрузки весов нужно около ${estimate} на балансе.`;
-    return { client, engine, minMbps, affordable, sessionCeiling: selection.ceiling, preview: {
+    return { client, engine, minMbps, affordable, sessionCeiling: Math.min(selection.ceiling, cap, options?.sessionCeiling ?? Infinity), preview: {
       provider: providerId(), plan: currentPlan,
       estimate: { ...costs, coversSession: account ? account.balance >= costs.session : null },
       offer: { id: best.id, hourly: best.hourly, diskHourly: best.diskHourly, networkMbps: best.networkMbps,
@@ -948,11 +993,21 @@ export default async function plugin(bb: BbPluginApi) {
     lastConnect = 0;
     lastAutoStop = 0;
     const provider = providerId();
+    const amount = benchmark ? Infinity : spendingLimit(preview.plan, provider);
+    const planDeadline = options?.limitAt ?? (!benchmark && preview.plan.stopAfterPlan
+      ? Date.now() + (preview.plan.workMinutes + preview.plan.setupMinutes) * 60_000 : Infinity);
     for (const offer of affordable.slice(0, 5)) {
       const label = `rentgpu-fast-${randomUUID()}`;
       const requestedAt = Date.now();
+      const limitAt = Math.min(planDeadline, requestedAt + Math.floor((amount - offer.download) / offer.hourly * hour));
+      if (limitAt <= requestedAt) {
+        await store(null);
+        throw new Error("Лимит аренды исчерпан.");
+      }
       const pending: Rental = {
         requestedAt, minMbps, rebuild: true, offerId: offer.id, generation: model, gpuModel: gpu,
+        ...(Number.isFinite(limitAt) && { limitAt }),
+        ...(Number.isFinite(amount) && { spend: { amount, hourly: offer.hourly, download: offer.download } }),
         ...(benchmark ? { benchmark: { ...benchmark, stopAt: requestedAt + benchmark.minutes * 60_000, downloadUsd: offer.download } } : { engine, sessionCeiling }),
         provider, ...(provider === "vast" && { label }),
         ...(excludedOffer !== undefined && { retriedNetwork: true }),
@@ -1085,6 +1140,9 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     generation: value => safely(() => saveGeneration(value)),
     compare_providers: compareProviders,
+    gpu_deals: gpuDeals,
+    gpu_price_history: priceHistory,
+    set_gpu_watch: async enabled => { await gpuWatch.setEnabled(enabled); return readStatus(); },
     preflight: options => exclusive(async () => {
       try { return (await prepareStart(options, { ...generation, dflash: options?.dflash ?? generation.dflash }, selectedGpu, undefined, true)).preview; }
       catch (error) {
@@ -1142,7 +1200,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     stop: () => safely(() => requestStop("manual")),
   });
-  bb.cli.register(rentalCli(readStatus, () => receipts, () => compareProviders(null)));
+  bb.cli.register(rentalCli(readStatus, () => receipts, () => compareProviders(null), () => gpuDeals(null), priceHistory));
   bb.background.service("qwen-session", {
     async start(signal) {
       if (old.success) await closeTunnel({ ...legacyEndpoint, port: old.data.port }, oldSocket);

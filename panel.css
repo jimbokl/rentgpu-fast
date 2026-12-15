@@ -252,6 +252,42 @@
 }
 
 .rentgpu-button--full { width: 100%; min-height: 43px; font-size: 14px; }
+.rentgpu-deals {
+  padding: 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--rental-line);
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.rentgpu-deals h2 { font-size: 15px; margin: 0; }
+.rentgpu-deals p, .rentgpu-deals summary > span:not(.rentgpu-deal-heading) {
+  display: block;
+  color: var(--rental-muted);
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.rentgpu-deals details { padding-block: 10px; margin-top: 6px; border-top: 1px solid var(--rental-line); }
+.rentgpu-deals summary { cursor: pointer; list-style: none; }
+.rentgpu-deals summary::-webkit-details-marker { display: none; }
+.rentgpu-deal-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; font-size: 13px; }
+.rentgpu-deal-heading strong::before { content: "▸ "; color: var(--rental-muted); }
+.rentgpu-deals details[open] .rentgpu-deal-heading strong::before { content: "▾ "; }
+.rentgpu-watch[open] > summary strong::before { content: "▾ "; }
+.rentgpu-watch-row { border-top: 1px solid var(--rental-line); padding-top: 9px; margin-top: 9px; }
+.rentgpu-watch-row strong::before { content: none; }
+.rentgpu-prices { width: 100%; margin-top: 8px; border-collapse: collapse; font-size: 12px; }
+.rentgpu-prices :is(td, th) { text-align: right; padding: 5px 1px; border-bottom: 1px solid var(--rental-line); }
+.rentgpu-prices th:first-child { text-align: left; }
+.rentgpu-prices tr[data-best="true"] { color: var(--rental-green); font-weight: 700; }
+.rentgpu-deals em, .rentgpu-deals .rentgpu-deal-best {
+  color: var(--rental-green) !important;
+  display: inline-block;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  margin-right: 8px;
+}
 .rentgpu-button--primary {
   background: var(--rental-green);
   color: var(--rental-on-green);

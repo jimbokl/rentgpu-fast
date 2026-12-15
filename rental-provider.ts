@@ -21,6 +21,8 @@ export const rentalPlanSchema = z.object({
   sessionsPerWeek: z.number().int().positive(),
   usdRub: z.number().positive().optional(),
   hostPremiumPct: z.number().int().min(0).max(100).optional(),
+  stopAfterPlan: z.boolean().optional(),
+  maxRentalRub: z.number().positive().optional(),
 });
 export type RentalPlan = z.infer<typeof rentalPlanSchema>;
 export const defaultRentalPlan: RentalPlan = { workMinutes: 240, setupMinutes: 0, sessionsPerWeek: 5 };
@@ -65,6 +67,11 @@ export type Offer = {
 };
 
 export const sessionCost = (offer: Offer, hours: number) => offer.hourly * hours + offer.download;
+
+export function spendingLimit(plan: RentalPlan, provider: RentalProviderId) {
+  if (plan.maxRentalRub === undefined) return Infinity;
+  return plan.maxRentalRub / (provider === "vast" ? plan.usdRub ?? defaultUsdRub : 1);
+}
 
 // Compare like GPUs in coarse bands. Tiny differences in reported clocks,
 // reserved VRAM or bandwidth should not outweigh the rest of the machine.

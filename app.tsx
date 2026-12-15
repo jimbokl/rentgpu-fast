@@ -11,6 +11,8 @@ import "./panel.css";
 type Status = z.infer<(typeof rpcContract)["status"]["output"]>;
 type Preflight = z.infer<(typeof rpcContract)["preflight"]["output"]>;
 type Comparison = z.infer<(typeof rpcContract)["compare_providers"]["output"]>;
+type Deals = z.infer<(typeof rpcContract)["gpu_deals"]["output"]>;
+type Prices = z.infer<(typeof rpcContract)["gpu_price_history"]["output"]>;
 type Generation = Status["generation"];
 const descriptions: Record<Status["phase"], string> = {
   off: "Сервер выключен",
@@ -62,6 +64,144 @@ function HostSummary({ offer }: { offer: NonNullable<Preflight["offer"]> }) {
     `надёжность ${money.format(offer.reliability * 100)}%`,
   ];
   return <p className="mt-1 text-muted-foreground">По каталогу · {details.filter(Boolean).join(" · ")}</p>;
+}
+
+function GpuDeals({ scan }: { scan: Deals }) {
+  const { plan, deals, checkedAt, usdRub, downloadGb, engine, minMbps, diskGb } = scan;
+  const rub = (value: number) => currencyFormats.RUB.format(value);
+  return <section className="rentgpu-deals" aria-label="Цены совместимых GPU" aria-live="polite">
+    <h2>По стоимости сеанса</h2>
+    <p>{engineLabels[engine]} · {durationLabel(plan.workMinutes)} работы + {durationLabel(plan.setupMinutes)} подготовки</p>
+    {deals.map((d, index) => <details key={d.gpu + d.provider}>
+      <summary>
+        <span className="rentgpu-deal-heading">
+          <strong>{gpuProfiles[d.gpu].label} · {providerProfiles[d.provider].name}</strong>
+          <b>{rub(d.sessionRub)}</b>
+        </span>
+        <span>{rub(d.hourlyRub)}/ч с диском · {rub(d.downloadRub)} за загрузку</span>
+        <span>Надёжность по данным каталога {money.format(d.reliability * 100)}%</span>
+        {d.breakEven && <span>{d.breakEven.workMinutes > 0
+          ? <>Чтобы уложиться в цену {gpuProfiles[d.breakEven.gpu].label}, надо выполнить ту же работу за ≈ {money.format(d.breakEven.workMinutes)} мин или быстрее.</>
+          : <>Подготовка с загрузкой уже стоит столько же или больше, чем сеанс на {gpuProfiles[d.breakEven.gpu].label}.</>}</span>}
+        {d.belowMedianPct !== null && d.belowMedianPct >= 10 &&
+          <em>На {money.format(d.belowMedianPct)}% ниже медианы</em>}
+        {d.previousLowRub !== null && d.previousLowRub - d.sessionRub >= 0.01 &&
+          <em>Новый минимум за 7 дней</em>}
+        {index === 0 && <span className="rentgpu-deal-best">Самый дешёвый сеанс</span>}
+      </summary>
+      <p>Карта {rub(d.hourlyRub - d.diskHourlyRub)}/ч + диск {rub(d.diskHourlyRub)}/ч. Час полезной работы {rub(d.workHourRub)}. В месяц ≈ {rub(d.monthRub)}.</p>
+      <p>Предложений в выборке — {d.count}. {d.medianRub !== null && <>Медиана сеанса {rub(d.medianRub)}.</>}</p>
+      {d.previousLowRub !== null && <p>Минимум прошлых проверок за 7 дней {rub(d.previousLowRub)}.</p>}
+      <p>№{d.offerId} · {tokens.format(d.networkMbps)} Мбит/с</p>
+    </details>)}
+    {scan.unavailable.map(row => <p key={row.gpu + row.provider}>{gpuProfiles[row.gpu].label} · {providerProfiles[row.provider].name} — {row.problem}</p>)}
+    <p>Диск {diskGb} ГБ · разовая загрузка {money.format(downloadGb)} ГБ · от {tokens.format(minMbps)} Мбит/с · курс {money.format(usdRub)} ₽/$.</p>
+    <p>Цены на {balanceDate.format(checkedAt)}. Скорость работы карт может различаться. Выбор карты и провайдера не изменён.</p>
+    {!scan.historySaved && <p>Не удалось обновить историю цен.</p>}
+  </section>;
+}
+
+function GpuWatch({ watch, toggle }: { watch: Status["gpuWatch"]; toggle: () => Promise<void> }) {
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const { latest, enabled, limits, lastSentAt, channels, deliveryFailed } = watch;
+  const rub = (value: number) => currencyFormats.RUB.format(value);
+  async function change() {
+    setSaving(true);
+    setFailed(false);
+    try { await toggle(); }
+    catch { setFailed(true); }
+    finally { setSaving(false); }
+  }
+  return <details className="rentgpu-deals rentgpu-watch">
+    <summary>
+      <span className="rentgpu-deal-heading">
+        <strong>Уведомления о скидках</strong>
+        <b>{enabled ? "Включены" : "Выключены"}</b>
+      </span>
+      {enabled && latest && <span>{balanceDate.format(latest.checkedAt)} · найдено {latest.matches.length}
+        {latest.failed.length > 0 && " · неполные данные"}{deliveryFailed && " · сбой отправки"}</span>}
+    </summary>
+    <p>Проверяем Тераферму и Vast.ai раз в час. Порог за карту без диска и трафика. Автоматической аренды нет.</p>
+    <p>{gpuModelSchema.options.map(gpu => `${gpuProfiles[gpu].label} ≤ ${limits[gpu]} ₽/ч`).join(" · ")}</p>
+    <button type="button" className="rentgpu-button rentgpu-button--full" disabled={saving} onClick={() => void change()}>
+      {saving ? "Сохраняем…" : enabled ? "Выключить уведомления" : "Включить уведомления"}
+    </button>
+    {failed && <p role="alert">Не удалось обновить уведомления. Проверьте состояние и повторите попытку.</p>}
+    {enabled && latest && <>
+      <p>Сеанс по сохранённому плану · {latest.workMinutes} мин работы + {latest.setupMinutes} мин подготовки · {money.format(latest.usdRub)} ₽/$.</p>
+      {latest.matches.map(row => <div key={row.provider + row.gpu} className="rentgpu-watch-row">
+        <span className="rentgpu-deal-heading"><strong>{gpuProfiles[row.gpu].label} · {providerProfiles[row.provider].name}</strong>
+          <b>{rub(row.sessionRub)}</b></span>
+        <p>{rub(row.gpuRub)}/ч за карту · {rub(row.hourlyRub)}/ч с диском<br />
+          {engineLabels[row.engine]} · надёжность {money.format(row.reliability * 100)}% · №{row.offerId}</p>
+      </div>)}
+      {latest.failed.length > 0 && <p>Нет данных по {latest.failed.map(p => gpuProfiles[p.gpu].label + " · " + providerProfiles[p.provider].name).join(", ")}.</p>}
+      {latest.historySaved === false && <p role="alert">Часть цен не удалось записать в историю.</p>}
+      {deliveryFailed && <p>Не удалось отправить уведомление. Если цена сохранится, повторим при следующей проверке.</p>}
+      {lastSentAt !== null && <p>Последняя отправка {balanceDate.format(lastSentAt)} · {channels.join(", ")}.</p>}
+    </>}
+  </details>;
+}
+
+function PriceHistory({ status }: { status: Status }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [open, setOpen] = useState(false);
+  const [prices, setPrices] = useState<Prices | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [daily, setDaily] = useState(false);
+  const { workMinutes, setupMinutes, usdRub } = status.plan;
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setFailed(false);
+    setPrices(null);
+    rpc.call("gpu_price_history").then(
+      data => { if (active) setPrices(data); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [open, rpc, status.gpuWatch.latest?.checkedAt, status.selectedEngine, status.generation.dflash, workMinutes, setupMinutes, usdRub]);
+  const hour = (i: number) => String(i).padStart(2, "0") + ":00";
+  const days = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  const rub = (value: number | null) => value === null ? "—" : currencyFormats.RUB.format(value);
+  return <details className="rentgpu-deals rentgpu-watch" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><span className="rentgpu-deal-heading"><strong>Когда дешевле арендовать</strong></span>
+      <span>Цены по часам и дням недели · Калининград</span></summary>
+    {open && !prices && <p>{failed ? "Не удалось прочитать историю. Откройте блок ещё раз." : "Читаем историю…"}</p>}
+    {open && prices && <>
+      <p>За {prices.windowDays} дней · {workMinutes} + {setupMinutes} мин · {money.format(prices.usdRub)} ₽/$. Медиана самой низкой цены сеанса при каждой плановой проверке.</p>
+      <p>{prices.lastAutoAt ? "Последний замер " + balanceDate.format(prices.lastAutoAt) : "Ждём первую плановую проверку."} Минимум за 7 дней учитывает также ручные и архивные проверки.</p>
+      <label className="rentgpu-field">Группировка
+        <select className="rentgpu-input" value={daily ? "day" : "hour"} onChange={event => setDaily(event.target.value === "day")}>
+          <option value="hour">По часам</option><option value="day">По дням недели</option>
+        </select>
+      </label>
+      {prices.series.map(row => {
+        const best = daily ? row.bestWeekday : row.bestHour;
+        const label = (index: number) => daily ? days[index] : hour(index);
+        const bands = (daily ? row.weekdays : row.hours).filter(b => b.checks);
+        return <details key={row.provider + row.gpu}>
+          <summary>
+            <span className="rentgpu-deal-heading"><strong>{gpuProfiles[row.gpu].label} · {providerProfiles[row.provider].name}</strong>
+              <b>{rub(row.medianRub)}</b></span>
+            <span>В наличии {row.available} из {row.checks} · ошибок {row.errors}</span>
+            {row.weekLowRub !== null && <span>Минимум за 7 дней {rub(row.weekLowRub)}</span>}
+            {best && <em>Выгоднее в {label(best.index)} · {rub(best.sessionRub)} за сеанс</em>}
+          </summary>
+          <p>{engineLabels[row.engine]} · {money.format(row.downloadGb)} ГБ за сеанс</p>
+          {bands.length > 0 && <table className="rentgpu-prices">
+            <thead><tr><th>{daily ? "День" : "Час"}</th><th>Есть</th><th>Карта/ч</th><th>Сеанс</th></tr></thead>
+            <tbody>{bands.map(b => <tr key={b.index} data-best={best?.index === b.index}>
+              <th scope="row">{label(b.index)}</th><td>{b.available}/{b.checks}</td>
+              <td>{rub(b.gpuRub)}</td><td>{rub(b.sessionRub)}</td>
+            </tr>)}</tbody>
+          </table>}
+        </details>;
+      })}
+      <p>Цены карты и сеанса считаются отдельно. Для рекомендации нужны хотя бы 7 дней наблюдений по часам или 3 недели по дням. Пропуски каталога в цены не входят.</p>
+    </>}
+  </details>;
 }
 
 function ProviderComparison({ comparison }: { comparison: Comparison }) {
@@ -141,10 +281,11 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const [secret, setSecret] = useState("");
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [comparison, setComparison] = useState<Comparison | null>(null);
+  const [deals, setDeals] = useState<Deals | null>(null);
   const [draft, setDraft] = useState<Generation | null>(null);
   const [draftPlan, setDraftPlan] = useState<Status["plan"] | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_engine" | "set_gpu" | "set_provider" | "set_plan" | "set_agent_limit" | "preflight" | "compare_providers" | "refresh_balance" | "refresh_receipt" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "configure" | "auto_stop" | "generation" | "set_context" | "set_engine" | "set_gpu" | "set_provider" | "set_plan" | "set_agent_limit" | "preflight" | "compare_providers" | "gpu_deals" | "refresh_balance" | "refresh_receipt" | null>(null);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
@@ -158,15 +299,26 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   function clearQuotes() {
     setPreflight(null);
     setComparison(null);
+    setDeals(null);
   }
   async function act(action: NonNullable<typeof busy>, value?: Generation["context"] | AgentLimit | EngineProfile | GpuModel | RentalProviderId) {
     setBusy(action);
     setError("");
     try {
+      if (action === "gpu_deals") {
+        const checked = rentalPlanSchema.safeParse(plan);
+        if (!checked.success) {
+          setError("Проверьте время работы и подготовки, число спринтов и курс доллара.");
+          return;
+        }
+        clearQuotes();
+        setDeals(await rpc.call("gpu_deals", { dflash: options?.dflash, plan: checked.data }));
+        return;
+      }
       if (draftPlan && (action === "set_plan" || action === "preflight" || action === "compare_providers" || action === "start")) {
         const checked = rentalPlanSchema.safeParse(draftPlan);
         if (!checked.success) {
-          setError("Проверьте время, число спринтов, курс и доплату за хост от 0 до 100%.");
+          setError("Проверьте время, число спринтов, курс, лимит расходов и доплату за хост от 0 до 100%.");
           return;
         }
         clearQuotes();
@@ -397,12 +549,25 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
                 clearQuotes();
               }} />
             </label>
+            <label>Лимит аренды, ₽
+              <input className={control} type="number" min="0.01" step="0.01" placeholder="Без лимита" value={plan.maxRentalRub ?? ""} disabled={Boolean(busy)} onChange={event => {
+                setDraftPlan({ ...plan, maxRentalRub: event.target.value ? Number(event.target.value) : undefined });
+                clearQuotes();
+              }} />
+            </label>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">При 0% выбираем лучший хост по минимальной цене спринта. Увеличьте лимит, чтобы учесть более дорогие варианты с быстрой памятью и PCIe.</p>
-          <p className="mt-2 text-xs text-muted-foreground">План используется при подборе и расчёте цены. Остановка управляется отдельно.</p>
+          <label className="mt-3 flex items-center gap-2">
+            <input type="checkbox" checked={plan.stopAfterPlan ?? false} disabled={Boolean(busy)} onChange={event => {
+              setDraftPlan({ ...plan, stopAfterPlan: event.target.checked });
+              clearQuotes();
+            }} />
+            Остановить через {durationLabel(plan.workMinutes + plan.setupMinutes)} с заказа, включая подготовку
+          </label>
+          <p className="mt-2 text-xs text-muted-foreground">Лимиты действуют даже во время ответа. BB должен работать. Сумма расчётная, возможны задержки остановки и дополнительные списания за трафик.</p>
           <div className="mt-3 flex gap-2">
             <button type="submit" className={button} disabled={!draftPlan || Boolean(busy)}>Сохранить план</button>
-            {draftPlan && <button type="button" className={button} disabled={Boolean(busy)} onClick={() => setDraftPlan(null)}>Отменить правки</button>}
+            {draftPlan && <button type="button" className={button} disabled={Boolean(busy)} onClick={() => { setDraftPlan(null); clearQuotes(); }}>Отменить правки</button>}
           </div>
         </form>
       </details>
@@ -411,10 +576,17 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
       {status?.phase === "off" && <button className={`${button} rentgpu-button--primary rentgpu-button--full`} onClick={() => void act("start")} disabled={!canStart || !contextFits || !gpuFits || Boolean(busy)}>Запустить сервер и начать работать</button>}
       {canQuote && <button className={button} onClick={() => void act("preflight")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "preflight" ? "Проверяем цену…" : "Проверить цену"}</button>}
       {canQuote && <button className={button} onClick={() => void act("compare_providers")} disabled={!contextFits || !gpuFits || Boolean(busy)}>{busy === "compare_providers" ? "Сравниваем цены…" : "Сравнить провайдеров"}</button>}
+      {canQuote && <button className={`${button} rentgpu-button--full`} onClick={() => void act("gpu_deals")} disabled={!contextFits || Boolean(busy)}>{busy === "gpu_deals" ? "Сравниваем карты…" : "Найти дешёвые GPU"}</button>}
       {status && status.phase !== "off" && <button className={`${button} rentgpu-button--full`} onClick={() => void act("stop")} disabled={!status.canStop || status.invalidToken || Boolean(busy)}>Остановить сервер</button>}
       {status?.canStop && status.serverId != null && status.phase !== "benchmark" && <button className="rentgpu-text-button" onClick={() => void act("auto_stop")} disabled={Boolean(busy)}>{status.idleDisabled ? "Включить автоостановку" : "Отменить автоостановку"}</button>}
     </div>
     {status?.phase === "off" && comparison && <ProviderComparison comparison={comparison} />}
+    {status?.limitAt != null && <p className="mb-2 text-sm font-medium">До остановки по лимиту {countdown(status.limitAt, now)}</p>}
+    {status?.phase === "off" && deals && deals.engine === engine && <GpuDeals scan={deals} />}
+    {status?.gpuWatch && <GpuWatch watch={status.gpuWatch} toggle={async () => {
+      setStatus(await rpc.call("set_gpu_watch", !status.gpuWatch.enabled));
+    }} />}
+    {status?.gpuWatch && <PriceHistory status={status} />}
     {status?.phase === "off" && preflight?.provider === status.provider && <section aria-label="Цена перед запуском" aria-live="polite" className="mb-4 rounded-md border border-border p-3 text-sm">
       {preflight.offer && <>
         {preflight.estimate && <>
