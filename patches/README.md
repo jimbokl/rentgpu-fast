@@ -11,11 +11,11 @@ for arch in 86 89; do
 done
 ```
 
-`seppia-cuda128-build.patch` passes both template tags by value to a single generic lambda so NVCC does not treat the outer capture as a reference type. `seppia-bb.patch` exposes model readiness and prevents repeated tool calls with unchanged results from keeping one turn alive indefinitely. The guard checks the current user turn, replans on repeated steps and returns `finish_reason: stop` after four repetitions or four iterations of a two-step cycle. Set `SEPPIA_STOP_TOOL_LOOPS=0` when intentionally testing repeated polling inside one turn.
+`seppia-cuda128-build.patch` passes both template tags by value to a single generic lambda so NVCC does not treat the outer capture as a reference type. `seppia-bb.patch` exposes model readiness and adds the Chat Completions tool loop guard. `seppia-context-integrity.patch` preserves prior turns and fixes indentation in regular and streamed ChatML responses.
 
-`seppia-context-integrity.patch` limits replanning to the earlier occurrence of the latest repeated call and its result. It preserves previous turns, unrelated calls, and any visible text accompanying the removed call. The loop detector counts repeats across assistant messages so a single parallel batch can complete. The ChatML parser also preserves indentation on the first nonblank line of an answer in both regular and streamed responses.
+`seppia-loop-guard.patch` runs after the reasoning budget patch and checks all cycle lengths within the current turn. Each assistant batch is one step, with replies matched by call ID. The second identical round gets a single hint. On the third complete round (fourth for a single repeated step), Seppia keeps the latest cycle, omits redundant tool-only batches from the rendered request and asks the model to continue with a different action. JSON and SSE both run normal inference with tools available. Changes to arguments or outputs break the match. Only increasing, same-turn `rengine_progress` markers may bridge a user boundary. Set `SEPPIA_STOP_TOOL_LOOPS=0` for intentional repeat tests.
 
-The fourth patch adds a reasoning budget to the chat API. To run the CPU tests without a CUDA build, prepare the same source tree first.
+`seppia-budget.patch` adds a reasoning budget to the chat API. To run the CPU tests without a CUDA build, prepare the same source tree first.
 
 ```bash
 src=$(bash astra/sprint-3/windows-3090/build.sh source | tail -1)

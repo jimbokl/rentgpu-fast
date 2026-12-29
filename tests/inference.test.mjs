@@ -256,16 +256,18 @@ test("continues after unchanged Seppia tool results and asks for a useful handof
   assert.deepEqual((await ask(history(1, ["status", "status", "status", "status"]))).messages,
     history(1, ["status", "status", "status", "status"]));
   const persistent = await ask(history(8));
-  assert.equal(persistent.tool_choice, "none");
-  assert.match(persistent.messages.at(-1).content, /Report what you completed/);
+  assert.equal(persistent.tool_choice, "auto");
+  assert.deepEqual(persistent.tools, tools);
+  assert.match(persistent.messages.at(-1).content, /materially different tool action/);
   const marked = (label, turns = 8) => history(turns).flatMap((item, index) =>
     item.role === "tool" ? [item, label(index / 2)] : [item]);
   const marker = step => ({ role: "user", name: "rengine_progress", content: JSON.stringify({ turn: "t1", step }) });
   const repeated = marked(marker);
-  const stopped = await ask(repeated);
-  assert.equal(stopped.tool_choice, "none");
-  assert.deepEqual(stopped.messages.at(-1), repeated.at(-1));
-  assert.equal((await ask(repeated.slice(0, -1))).tool_choice, "none");
+  const continued = await ask(repeated);
+  assert.equal(continued.tool_choice, "auto");
+  assert.deepEqual(continued.tools, tools);
+  assert.deepEqual(continued.messages.at(-1), repeated.at(-1));
+  assert.equal((await ask(repeated.slice(0, -1))).tool_choice, "auto");
   assert.deepEqual((await ask(repeated, "required")).messages, repeated);
   const counters = marked(step => ({ role: "user", content: "Step: " + step }));
   const hinted = await ask(counters);

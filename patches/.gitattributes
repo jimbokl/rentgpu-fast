@@ -1,0 +1,2 @@
+# A blank context line is a single space, including at the end of a hunk.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

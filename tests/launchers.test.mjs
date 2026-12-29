@@ -242,6 +242,7 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
   await writeFile(join(root, "meminfo"), "MemAvailable: 8388608 kB\n");
   await writeFile(join(root, "groups"), "0::/\n");
   await stub("stat", "echo tmpfs");
+  await stub("nvidia-smi", "echo 24564");
   await stub("mktemp", 'echo "$PWD/cache"');
   for (const context of [409600, 1048576]) {
     await stub("df", `printf 'header\\ntmpfs 0 0 ${context === 409600 ? 8000000 : 65536} 0 /dev/shm\\n'`);
@@ -264,18 +265,47 @@ test("Seppia keeps SealKV and DFlash2 with 400K and 1M windows", async t => {
   }
 });
 
+test("Astra grows KV on demand when VRAM is tight and preserves the fixed plan on missing telemetry", async t => {
+  const { root, env, script, stub } = await sandbox(t, "seppia-grow");
+  await mkdir(join(root, "bin"));
+  await writeFile(join(root, ".ready"), "astra-s4\n");
+  await stub("flock", "exit 0");
+  await stub("df", "exit 1");
+  await stub("timeout", 'shift\nexec "$@"');
+  await writeFile(join(root, "bin/seppia"), '#!/bin/sh\nprintf "%s\\n" "$@" > "args.$6"\n', { mode: 0o755 });
+  const path = await script("cloud/start-cloud.sh");
+  for (const [reading, grow] of [["22527", true], ["22528", false], ["N/A", false]]) {
+    const port = await unusedPort();
+    await stub("nvidia-smi", `echo ${reading}`);
+    execFileSync("bash", [path, port, "409600", "off"], { env });
+    let args = "";
+    for (let i = 0; i < 150 && !args.includes("--max-queue"); i++) {
+      await sleep(20);
+      args = await readFile(join(root, "args." + port), "utf8").catch(() => "");
+    }
+    assert.match(args, /--ctx\n409600\n/);
+    assert.equal(args.includes("--kv-grow\non\n"), grow);
+    assert.equal(args.includes("--no-kv-grow\n"), !grow);
+  }
+});
+
 test("Astra sizes tmpfs KV against free space, available RAM and parent cgroups", async t => {
   const { root } = await sandbox(t, "cache");
   const launcher = await readFile(shell("cloud/start-cloud.sh"), "utf8");
-  const policy = launcher.slice(launcher.indexOf("cache_budget_gib()"), launcher.indexOf("if grep -qx astra-s4"));
+  const policy = launcher.slice(launcher.indexOf("host_memory()"), launcher.indexOf("\n}\n") + 3);
+  const available = () => execFileSync("bash", ["-c",
+    launcher.replace("/proc/meminfo /proc/self/cgroup /sys/fs/cgroup", "meminfo groups controllers"),
+    "./start-cloud.sh", "--available-mib"], { cwd: root, encoding: "utf8" }).trim();
   const budget = shmGiB => execFileSync("bash", ["-c",
     policy.replace("/proc/meminfo /proc/self/cgroup /sys/fs/cgroup", "meminfo groups controllers")
-      + `cache_budget_gib ${shmGiB * 1024 ** 2} || echo off`], { cwd: root, encoding: "utf8" }).trim();
+      + `host_memory ${shmGiB * 1024 ** 2} || echo off`], { cwd: root, encoding: "utf8" }).trim();
   await writeFile(join(root, "meminfo"), "MemAvailable: 67108864 kB\n");
   await writeFile(join(root, "groups"), "0::/service/job\n");
   const base = join(root, "controllers");
   await mkdir(join(base, "service/job"), { recursive: true });
   await writeFile(join(base, "memory.max"), "max");
+  assert.equal(available(), "65536");
+  await assert.rejects(stat(join(root, "serve.lock")), { code: "ENOENT" });
   assert.equal(budget(64), "16");
   assert.equal(budget(11), "10");
   assert.equal(budget(4), "off");
@@ -283,11 +313,19 @@ test("Astra sizes tmpfs KV against free space, available RAM and parent cgroups"
   await writeFile(join(base, "service/memory.max"), String(24 * gib));
   assert.equal(budget(64), "off");
   await writeFile(join(base, "service/memory.current"), String(6 * gib));
+  assert.equal(available(), String(18 * 1024));
+  await writeFile(join(base, "service/memory.stat"), `inactive_file ${2 * gib}\n`);
+  assert.equal(available(), String(20 * 1024));
   assert.equal(budget(64), "9");
+  await writeFile(join(base, "service/job/memory.max"), String(4 * gib));
+  await writeFile(join(base, "service/job/memory.current"), String(5 * gib));
+  assert.equal(available(), "0");
   await writeFile(join(root, "groups"), "4:cpu:/\n5:memory:/job\n");
   await mkdir(join(base, "memory"));
   await writeFile(join(base, "memory/memory.limit_in_bytes"), String(10 * gib));
   await writeFile(join(base, "memory/memory.usage_in_bytes"), String(3 * gib));
+  await writeFile(join(base, "memory/memory.stat"), `total_inactive_file ${gib}\n`);
+  assert.equal(available(), "8192");
   assert.equal(budget(64), "off");
 });
 

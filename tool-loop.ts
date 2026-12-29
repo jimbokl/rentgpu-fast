@@ -3,9 +3,9 @@ type Message = { role?: string; name?: string; content?: unknown; tool_calls?: T
 type Step = { assistant: number; signature: string };
 
 const replanAfter = 4;
-const summarizeAfter = 8;
+const strongRecoveryAfter = 8;
 const periods = [1, 2, 3, 4];
-const maxSteps = summarizeAfter * Math.max(...periods);
+const maxSteps = strongRecoveryAfter * Math.max(...periods);
 
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
@@ -93,16 +93,15 @@ export function recoverToolLoop(body: unknown): unknown {
   const period = periods.find(value => repeats(steps, value, replanAfter));
   if (period === undefined) return body;
 
-  const summarize = !advisory && repeats(steps, period, summarizeAfter);
-  const notice = summarize
-    ? "[RentGPU Fast] These tool calls still return the same results. Report what you completed, what remains blocked, and the next concrete action. Keep the original task in view."
+  const persistent = !advisory && repeats(steps, period, strongRecoveryAfter);
+  const notice = persistent
+    ? "[RentGPU Fast recovery] The same calls have repeated for eight rounds. Continue the original task with a materially different tool action or different arguments. Use the existing evidence, verify the result, and preserve the user's constraints. Do not finish by repeating the same call or merely describing a plan."
     : "[RentGPU Fast] The same tool calls returned unchanged results several times. Continue the original task using a different action or materially different arguments. If waiting for a background job, use one bounded wait and then check its status.";
   const content = typeof last.content === "string"
     ? `${last.content}\n\n${notice}`
     : [...last.content, { type: "text", text: notice }];
   return {
     ...request,
-    ...(summarize && { tool_choice: "none" }),
     messages: request.messages.map((message, index) => index === lastTool ? { ...last, content } : message),
   };
 }

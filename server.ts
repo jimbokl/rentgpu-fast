@@ -1,3 +1,4 @@
+import { glmContract, glmRental } from "./glm-rental.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { z } from "zod";
 import { modelPort, modelProxy, tunnelPort } from "./model-proxy.ts";
 import { agentLimitSchema, contextWindows, defaultAgentLimit, defaultGeneration, engineSchema, generationSchema, profileGeneration, rosettaModelId, rosettaProfile, seppiaContextSchema, seppiaDflashProfile, supportsContext, withContext, type EngineProfile, type Generation } from "./generation.ts";
 import { benchmarkPlanSchema, isolatedBenchmark, isolatedBenchmarkStatusSchema } from "./benchmark-rental.ts";
-import { emptyInference, gpuSchema, inferenceSchema, readGpu, requestActivitySchema, type Gpu } from "./inference.ts";
+import { emptyInference, gpuSchema, inferenceSchema, readGpu, readHostMemory, requestActivitySchema, type Gpu } from "./inference.ts";
 import { defaultGpu, diskGb, draftBytes, gpuModelSchema, gpuProfiles, supportsGpu, teraferma, template, weightsBytes } from "./teraferma.ts";
 import { defaultProvider, defaultRentalPlan, defaultUsdRub, hostSpecsSchema, providerProfiles, providerSchema, rentalPlanSchema, RentalProviderError, selectHosts, sessionCost, spendingLimit, type Instance, type RentalProvider, type RentalProviderId, type SshEndpoint } from "./rental-provider.ts";
 import { vast } from "./vast.ts";
@@ -160,6 +161,7 @@ const statusSchema = z.object({
   dashboard: z.string(), tokenSettings: z.string(),
 });
 export const rpcContract = defineRpcContract({
+  ...glmContract,
   status: { input: z.null(), output: statusSchema },
   refresh_balance: { input: z.null(), output: statusSchema },
   refresh_receipt: { input: z.null(), output: statusSchema },
@@ -393,6 +395,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (!value || invalidToken) throw new Error(`Добавьте действующий API-ключ в настройках ${profile().name}.`);
     return clientFor(providerId(), value);
   };
+  const glmKey = "glm54-tera";
+  const glm = glmRental(await bb.storage.kv.get(glmKey), s => bb.storage.kv.set(glmKey, s),
+    () => credentials.apiToken, abort.signal);
   const isolatedKey = "isolated-vast-benchmark";
   const isolated = isolatedBenchmark(await bb.storage.kv.get(isolatedKey), value => bb.storage.kv.set(isolatedKey, value), () => {
     if (!credentials.vastApiKey) throw new Error("Добавьте API-ключ Vast.ai в настройках между рабочими слотами.");
@@ -496,10 +501,16 @@ export default async function plugin(bb: BbPluginApi) {
   function sampleGpu(id: number, endpoint: SshEndpoint) {
     if (Date.now() - lastGpuAt < 8000) return;
     lastGpuAt = Date.now();
-    const command = "nvidia-smi --query-gpu=power.draw,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits -i 0";
+    const engine = rental?.engine;
+    const probe = engine === seppiaDflashProfile || engine === "seppia"
+      ? `; if mem=$(bash ${engineFiles[engine].remote}/start-cloud.sh --available-mib 2>/dev/null); then echo "available_mib=$mem"; fi` : "";
+    const command = "nvidia-smi --query-gpu=power.draw,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits -i 0" + probe;
     void run("/usr/bin/ssh", [...sshArgs(endpoint.port, id, providerId()), "-S", socket, sshHost(endpoint), command], { timeout: 3000, signal: abort.signal })
       .then(({ stdout }) => {
-        if (rental?.id === id && !rental.stopping) gpuMetrics = readGpu(stdout, gpuMetrics, Date.now()) ?? gpuMetrics;
+        if (rental?.id !== id || rental.stopping || !isReady || rental.engine !== engine) return;
+        gpuMetrics = readGpu(stdout.split("\n", 1)[0], gpuMetrics, Date.now()) ?? gpuMetrics;
+        const available = readHostMemory(stdout);
+        if (probe && available !== undefined) proxy.sampleMemory(available);
       }, () => { /* GPU telemetry is optional. */ });
   }
   function readStatus(): z.infer<typeof statusSchema> {
@@ -907,7 +918,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function prepareStart(options: StartOptions | null, model: Generation, gpu = selectedGpu, excludedOffer?: number, allowPublicQuote = false) {
-    if (rental || legacyId) throw new Error("BB уже управляет арендой GPU.");
+    if (rental || legacyId || glm.status().lease) throw new Error("BB уже управляет арендой GPU.");
     if (providerId() === "vast" && isolated.hasLease()) throw new Error("Сначала завершите отдельный стенд Vast.ai.");
     if (!listening) throw new Error("BB ещё запускает локальный API. Повторите через несколько секунд.");
     const engine = engineFor(options);
@@ -1062,6 +1073,7 @@ export default async function plugin(bb: BbPluginApi) {
     message = null;
   }
   async function configure(provider: RentalProviderId, value: string) {
+    if (provider === "teraferma" && glm.status().lease) throw Error("Сначала завершите GLM.");
     if (provider !== providerId()) throw new Error("Сначала выберите провайдера аренды.");
     if (provider === "vast" && isolated.hasLease()) throw new Error("Остановите отдельный стенд Vast.ai перед сменой ключа.");
     const client = clientFor(provider, value);
@@ -1079,6 +1091,19 @@ export default async function plugin(bb: BbPluginApi) {
     poll();
   }
   bb.rpc.register(rpcContract, {
+    glm_quote: glm.offers,
+    glm_status: async () => glm.status(),
+    glm_start: p => exclusive(async () => {
+      if (rental || legacyId || isolated.hasLease()) throw Error("Уже есть активная аренда.");
+      if (!listening) throw Error("Служба RentGPU ещё не готова.");
+      return glm.start(p);
+    }),
+    glm_stop: p => exclusive(async () => {
+      const result = await glm.stop(p.requestedAt);
+      if (!result.lease) updatePower(false);
+      return result;
+    }),
+    glm_receipt: () => exclusive(glm.receipt),
     status: readStatus,
     refresh_balance: async () => { await refreshBalance(true); return readStatus(); },
     refresh_receipt: () => exclusive(refreshReceiptCharges),
@@ -1164,6 +1189,7 @@ export default async function plugin(bb: BbPluginApi) {
         ssh: ready ? instance?.access?.ssh ?? null : null };
     },
     start_isolated_benchmark: input => exclusive(async () => {
+      if (glm.status().lease) throw Error("Активна GLM.");
       if (rental && providerId() === "vast") return { ...isolated.status(), message: "BB уже управляет рабочей арендой Vast.ai." };
       return isolated.start(input);
     }),
@@ -1171,6 +1197,7 @@ export default async function plugin(bb: BbPluginApi) {
     stop_isolated_benchmark: isolated.stop,
     refresh_isolated_benchmark_receipt: isolated.refreshReceipt,
     attach: ({ id, minMbps, engine = "strata" }) => safely(async () => {
+      if (glm.status().lease) throw Error("Активна GLM.");
       if (rental) throw new Error("BB уже управляет арендой Терафермы.");
       if (providerId() !== defaultProvider) throw new Error("Подключение существующего сервера доступно для Терафермы.");
       const model = generationFor(engine, generation);
@@ -1213,6 +1240,11 @@ export default async function plugin(bb: BbPluginApi) {
         while (!signal.aborted) {
           poll();
           isolated.poll();
+          if (glm.status().lease) await exclusive(async () => {
+            updatePower(true);
+            await glm.poll();
+            if (!glm.status().lease) updatePower(false);
+          });
           if (rental || legacyId) void refreshBalance();
           await sleep(3500, undefined, { signal }).catch(() => undefined);
         }
@@ -1222,5 +1254,5 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
   });
-  bb.onDispose(async () => { abort.abort(); updatePower(false); await stopLocal(); });
+  bb.onDispose(async () => { glm.close(); abort.abort(); updatePower(false); await stopLocal(); });
 }
