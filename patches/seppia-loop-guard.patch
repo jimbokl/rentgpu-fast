@@ -1,0 +1,662 @@
+diff --git a/src/serve/tool_loop.h b/src/serve/tool_loop.h
+--- a/src/serve/tool_loop.h
++++ b/src/serve/tool_loop.h
+@@ -6,7 +6,7 @@
+ 
+ using Json = nlohmann::ordered_json;
+ 
+-enum class ToolLoopAction { none, replan, stop };
++enum class ToolLoopAction { none, replan, redirect };
+ 
+ struct ToolLoopDecision {
+     ToolLoopAction action = ToolLoopAction::none;
+diff --git a/src/serve/tool_loop.cpp b/src/serve/tool_loop.cpp
+--- a/src/serve/tool_loop.cpp
++++ b/src/serve/tool_loop.cpp
+@@ -2,12 +2,12 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
+-#include <iterator>
+-#include <span>
++#include <cstdint>
++#include <map>
+ #include <optional>
++#include <regex>
+ #include <string>
+ #include <string_view>
+-#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -25,93 +25,134 @@
+     return value && value->is_string() ? value->get_ref<const std::string&>() : std::string_view{};
+ }
+ 
+-struct Step {
+-    std::size_t assistant;
+-    std::size_t call;
+-    std::size_t result;
+-    std::string fingerprint;
++struct Progress {
++    std::string turn;
++    std::uint64_t step;
+ };
+ 
+-std::optional<Step> make_step(const Json& call, const Json& result, std::size_t assistant,
+-                              std::size_t call_index, std::size_t result_index) {
+-    const auto* function = member(call, "function");
+-    const auto* content = member(result, "content");
+-    if (!function || !content || string_at(*function, "name").empty()) return std::nullopt;
+-    const auto* arguments = member(*function, "arguments");
+-    if (!arguments) return std::nullopt;
+-    nlohmann::json args = *arguments;
+-    if (args.is_string()) {
+-        auto decoded = nlohmann::json::parse(args.get_ref<const std::string&>(), nullptr, false);
+-        if (!decoded.is_discarded()) args = std::move(decoded);
+-    }
+-    const auto signature = nlohmann::json::array({string_at(*function, "name"), args, *content});
+-    return Step{assistant, call_index, result_index, signature.dump()};
+-}
+-
+-std::vector<Step> collect_steps(const Json& messages, std::size_t begin, std::size_t end) {
+-    std::vector<Step> steps;
+-    for (std::size_t i = begin; i < end; ++i) {
+-        const auto* calls = member(messages[i], "tool_calls");
+-        if (string_at(messages[i], "role") != "assistant" || !calls || !calls->is_array() ||
+-            calls->empty() || calls->size() >= end - i) {
+-            continue;
++// Only the explicit, monotonic client marker can bridge a user boundary.
++// Free text (including "Step: 3"), another turn or a reset starts a new task.
++std::optional<Progress> progress(const Json& message) {
++    if (string_at(message, "name") != "rengine_progress") return {};
++    auto text = string_at(message, "content");
++    const auto* parts = member(message, "content");
++    if (parts && parts->is_array() && parts->size() == 1 && string_at(parts->front(), "type") == "text")
++        text = string_at(parts->front(), "text");
++    if (text.empty() || text.size() > 1024) return {};
++    auto value = Json::parse(text, nullptr, false);
++    const auto turn = string_at(value, "turn");
++    const auto* step = member(value, "step");
++    if (value.size() != 2 || turn.empty() || turn.size() > 128 || !step || !step->is_number_unsigned() ||
++        step->get<std::uint64_t>() > 9007199254740991ULL) return {};
++    return Progress{std::string(turn), step->get<std::uint64_t>()};
++}
++
++// Some failed shell probes recreate symbolic links on every attempt. A
++// changing clock alone must not disguise the same failure. Retain the date,
++// mode, path, target, exit status and diagnostics. Never change rendered data.
++void normalize_failed_listing(nlohmann::json& output) {
++    auto* part = &output;
++    if (output.is_array() && output.size() == 1 && output[0].is_object() &&
++        output[0].value("type", Json{}) == "text" && output[0].contains("text")) part = &output[0]["text"];
++    if (!part->is_string()) return;
++    auto& text = part->get_ref<std::string&>();
++    if (text.find(" -> ") == std::string::npos) return;
++    static const std::regex error(R"((?:^|\n)Command exited with code [1-9][0-9]{0,8}[\r\n]{0,4}$)");
++    if (!std::regex_search(text, error)) return;
++    static const std::regex symlink(
++        R"((^|\n)(l[rwxstST-]{9}[ \t]{1,16}\d{1,12}[ \t]{1,16}\S{1,128}[ \t]{1,16}\S{1,128}[ \t]{1,16}\d{1,20}[ \t]{1,16}\d{4}-\d\d-\d\d )\d\d:\d\d(?=[ \t]{1,16}\S{1,1024}[ \t]{1,16}->[ \t]))");
++    text = std::regex_replace(text, symlink, "$1$2<clock>");
++}
++
++// One assistant decision is a single observation, including every parallel
++// result in call order. IDs associate replies, but never enter the comparison.
++using Batch = std::vector<std::string>;
++
++std::optional<Batch> observation(const Json& messages, std::size_t assistant, std::size_t end) {
++    const auto& message = messages[assistant];
++    const auto* calls = member(message, "tool_calls");
++    if (string_at(message, "role") != "assistant" || !calls || !calls->is_array() ||
++        calls->empty() || calls->size() != end - assistant - 1) return {};
++    std::map<std::string_view, const Json*> results;
++    for (auto i = assistant + 1; i < end; ++i) {
++        const auto id = string_at(messages[i], "tool_call_id");
++        const auto* content = member(messages[i], "content");
++        if (id.empty() || !content || !(content->is_string() || content->is_array()) ||
++            !results.emplace(id, content).second) return {};
++    }
++    Batch batch;
++    for (const auto& call : *calls) {
++        const auto it = results.find(string_at(call, "id"));
++        const auto* function = member(call, "function");
++        if (it == results.end() || !function || string_at(*function, "name").empty()) return {};
++        const auto* arguments = member(*function, "arguments");
++        if (!arguments) return {};
++        nlohmann::json args = *arguments;
++        if (args.is_string()) {
++            auto decoded = nlohmann::json::parse(args.get_ref<const std::string&>(), nullptr, false);
++            if (!decoded.is_discarded()) args = std::move(decoded);
+         }
+-        std::vector<Step> group;
+-        std::unordered_set<std::size_t> matched;
+-        for (std::size_t r = i + 1; r <= i + calls->size(); ++r) {
+-            const auto& result = messages[r];
+-            const auto id = string_at(result, "tool_call_id");
+-            if (string_at(result, "role") != "tool" || id.empty()) break;
+-            auto call = std::find_if(calls->begin(), calls->end(), [&](const Json& item) {
+-                return string_at(item, "id") == id;
+-            });
+-            if (call == calls->end()) break;
+-            const auto index = static_cast<std::size_t>(call - calls->begin());
+-            if (!matched.insert(index).second) break;
+-            auto item = make_step(*call, result, i, index, r);
+-            if (!item) break;
+-            group.push_back(std::move(*item));
++        // Sorted object keys, preserved array order and exact output text.
++        const auto name = string_at(*function, "name");
++        auto signature = nlohmann::json::array({name, args, *it->second});
++        if (name == "bash") normalize_failed_listing(signature[2]);
++        batch.push_back(signature.dump());
++        results.erase(it);
++    }
++    return batch;
++}
++
++// Prefix function over newest-first observations. Every prefix is a suffix
++// of the actual history. This checks all possible periods in one linear pass.
++struct Cycle {
++    ToolLoopAction action = ToolLoopAction::none;
++    std::size_t length = 0;
++    std::size_t period = 0;
++};
++
++Cycle decide(const std::vector<std::size_t>& tail) {
++    std::vector<std::size_t> prefix(tail.size());
++    Cycle cycle;
++    for (std::size_t i = 1; i < tail.size(); ++i) {
++        auto matched = prefix[i - 1];
++        while (matched && tail[i] != tail[matched]) matched = prefix[matched - 1];
++        if (tail[i] == tail[matched]) ++matched;
++        prefix[i] = matched;
++        const auto length = i + 1;
++        const auto period = length - matched;
++        if (length / period >= (period == 1 ? 4u : 3u)) {
++            cycle = {ToolLoopAction::redirect, length, period};
++        } else if (cycle.action != ToolLoopAction::redirect && length >= 2 * period) {
++            // Do not repeat the early hint at every rotation of ABCABC.
++            cycle = {length == 2 * period ? ToolLoopAction::replan : ToolLoopAction::none, length, period};
+         }
+-        if (group.size() != calls->size()) continue;
+-        steps.insert(steps.end(), std::make_move_iterator(group.begin()),
+-                     std::make_move_iterator(group.end()));
+-        i += calls->size();
+-    }
+-    return steps;
+-}
+-
+-bool repeats(std::span<const Step> steps, std::size_t period) {
+-    constexpr std::size_t k_stop_repetitions = 4;
+-    if (steps.size() < period * k_stop_repetitions) return false;
+-    const auto offset = steps.size() - period * k_stop_repetitions;
+-    for (std::size_t i = offset + period; i < steps.size(); ++i) {
+-        const auto& current = steps[i];
+-        const auto& previous = steps[i - period];
+-        if (current.assistant == previous.assistant || current.fingerprint != previous.fingerprint) return false;
+-    }
+-    return true;
+-}
+-
+-Json compact_messages(const Json& messages, const Step& duplicate) {
+-    auto filtered = Json::array();
+-    for (std::size_t i = 0; i < messages.size(); ++i) {
+-        if (i == duplicate.result) continue;
+-        if (i != duplicate.assistant) {
+-            filtered.push_back(messages[i]);
+-            continue;
+-        }
+-        auto message = messages[i];
+-        auto& calls = message["tool_calls"];
+-        calls.erase(calls.begin() + static_cast<Json::difference_type>(duplicate.call));
+-        if (calls.empty()) {
+-            const auto* content = member(message, "content");
+-            if (!content || content->is_null() || content->empty() ||
+-                (content->is_string() && content->get_ref<const std::string&>().empty())) continue;
+-            message.erase("tool_calls");
+-        }
+-        filtered.push_back(std::move(message));
+-    }
+-    return filtered;
++    }
++    return cycle;
++}
++
++struct Group {
++    std::size_t first;
++    std::size_t end;
++};
++
++// Remove only redundant tool-only batches from the current prompt. A group
++// with any visible assistant text stays intact. Keep the latest full cycle,
++// all earlier tasks and every message outside the matched suffix.
++Json recovery_view(const Json& messages, const std::vector<Group>& groups, const Cycle& cycle,
++                   std::size_t& last_result) {
++    auto revised = Json::array();
++    std::size_t copied = 0;
++    for (auto k = cycle.length; k > cycle.period; --k) {
++        const auto [first, end] = groups[k - 1];
++        const auto* content = member(messages[first], "content");
++        if (content && !content->is_null() &&
++            !(content->is_string() && content->get_ref<const std::string&>().empty())) continue;
++        for (; copied < first; ++copied) revised.push_back(messages[copied]);
++        copied = end;
++    }
++    last_result -= copied - revised.size();
++    for (; copied < messages.size(); ++copied) revised.push_back(messages[copied]);
++    return revised;
+ }
+ 
+ }  // namespace
+@@ -122,30 +163,53 @@
+     if (!tools || !tools->is_array() || tools->empty() ||
+         (choice && !choice->is_null() && *choice != "auto")) return {};
+     const auto* messages = member(request, "messages");
+-    if (!messages || !messages->is_array() || messages->empty() ||
+-        string_at(messages->back(), "role") != "tool") return {};
+-    std::size_t turn = messages->size();
+-    while (turn > 0 && string_at((*messages)[turn - 1], "role") != "user") --turn;
+-    if (turn == 0) return {};
+-    const auto steps = collect_steps(*messages, turn, messages->size());
+-    if (steps.size() < 2 || steps.back().result + 1 != messages->size()) return {};
+-    std::size_t first = steps.size() - 1;
+-    while (first > 0) {
+-        const auto& previous = steps[first - 1];
+-        const auto& current = steps[first];
+-        if (previous.assistant != current.assistant && previous.result + 1 != current.assistant) break;
+-        --first;
+-    }
+-    const auto tail = std::span<const Step>(steps).subspan(first);
+-    if (repeats(tail, 1) || repeats(tail, 2)) return {ToolLoopAction::stop, {}};
+-    constexpr std::size_t k_recent_steps = 4;
+-    const auto recent = tail.last(std::min(tail.size(), k_recent_steps));
+-    const auto& current = recent.back();
+-    const auto duplicate = std::find_if(recent.rbegin() + 1, recent.rend(), [&](const Step& item) {
+-        return item.assistant != current.assistant && item.fingerprint == current.fingerprint;
+-    });
+-    if (duplicate == recent.rend()) return {};
+-    return {ToolLoopAction::replan, compact_messages(*messages, *duplicate)};
++    if (!messages || !messages->is_array() || messages->empty()) return {};
++
++    std::map<Batch, std::size_t> symbols;
++    std::vector<std::size_t> tail;
++    std::vector<Group> groups;
++    auto end = messages->size();
++    auto last_result = end;
++    std::optional<Progress> newer;
++    while (end) {
++        if (string_at((*messages)[end - 1], "role") == "user") {
++            auto marker = progress((*messages)[end - 1]);
++            if (!marker || (newer && (marker->turn != newer->turn || marker->step >= newer->step))) break;
++            newer = std::move(marker);
++            --end;
++        }
++        auto begin = end;
++        while (begin && string_at((*messages)[begin - 1], "role") == "tool") --begin;
++        if (!begin || begin == end) break;
++        auto batch = observation(*messages, begin - 1, end);
++        if (!batch) break;
++        if (tail.empty()) last_result = end - 1;
++        const auto id = symbols.try_emplace(std::move(*batch), symbols.size()).first->second;
++        tail.push_back(id);
++        groups.push_back({begin - 1, end});
++        end = begin - 1;
++    }
++    // Never act on an orphan transcript without an originating user request.
++    while (end && string_at((*messages)[end - 1], "role") != "user") --end;
++    if (!end || tail.size() < 2) return {};
++    const auto cycle = decide(tail);
++    if (cycle.action == ToolLoopAction::none) return {};
++    const bool redirect = cycle.action == ToolLoopAction::redirect;
++    auto revised = redirect ? recovery_view(*messages, groups, cycle, last_result) : *messages;
++    std::string hint = "[REngine] The same actions returned identical results twice. Use the existing "
++                       "evidence and take a different step toward the original task.";
++    if (redirect) {
++        hint = "[REngine recovery] Continue the original task now. The last " +
++               std::to_string(cycle.period) + " tool step(s) repeated without new evidence. "
++               "Do not repeat those exact calls. Identify one missing fact and test a different "
++               "hypothesis using another source or materially different arguments. If a job is still "
++               "running, wait with a timeout before checking again. Preserve the user's constraints. "
++               "Use tools when needed. Do not just describe a plan or claim work you have not done.";
++    }
++    auto& content = revised[last_result]["content"];
++    if (content.is_string()) content.get_ref<std::string&>().append("\n\n").append(hint);
++    else content.push_back({{"type", "text"}, {"text", hint}});
++    return {cycle.action, std::move(revised)};
+ }
+ 
+ }  // namespace seppia::serve
+diff --git a/src/serve/chat.cpp b/src/serve/chat.cpp
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -166,39 +166,6 @@
+                   "id=%s prompt=%zu completion=%d finish=%s queued_s=%.3f ttft_s=%.3f tok_s=%.1f",
+                   job.id.c_str(), job.prompt_ids.size(), n, finish.c_str(), queued_s, ttft_s, tok_s);
+     log::emit("chat", fields);
+-}
+-
+-void finish_tool_loop(httplib::Response& response, const ChatRequest& request,
+-                      const std::string& model_id) {
+-    const std::string notice = "Repeated tool calls returned unchanged results. This turn was stopped.";
+-    const Job identity({}, 0, {});
+-    const auto created = static_cast<int64_t>(std::time(nullptr));
+-    const auto input_tokens = static_cast<int>(request.prompt_ids.size());
+-    const std::optional<std::string> reason = "stop";
+-    constexpr auto protocol = ApiProtocol::chat_completions;
+-    if (!request.stream) {
+-        const text::Completion result{{}, notice, {}, reason, {}};
+-        send_json(response, 200, protocol_completion_json(
+-            protocol, identity.id, created, model_id, result, input_tokens, 0));
+-        return;
+-    }
+-    response.set_header("Cache-Control", "no-cache");
+-    response.set_chunked_content_provider("text/event-stream",
+-        [id = identity.id, created, model_id, input_tokens, include_usage = request.include_usage,
+-         notice, reason](std::size_t, httplib::DataSink& sink) {
+-            std::atomic<bool> cancelled{false};
+-            SseTransport transport(sink, cancelled);
+-            try {
+-                auto writer = make_sse_writer(protocol, transport, id, created, model_id,
+-                                              input_tokens, include_usage);
+-                writer->write_delta(text::Delta{{}, notice, {}}, 0);
+-                writer->finish(reason, std::nullopt, 0);
+-                sink.done();
+-                return true;
+-            } catch (const ClientDisconnected&) {
+-                return false;
+-            }
+-        });
+ }
+ 
+ void log_disconnect(const Exchange& x) {
+@@ -308,12 +275,13 @@
+ 
+     ChatRequest parsed;
+     try {
+-        ToolLoopDecision loop;
+         if (stop_tool_loops_ && protocol == ApiProtocol::chat_completions) {
+-            loop = inspect_tool_loop(body);
+-            if (loop.action == ToolLoopAction::replan) {
++            auto loop = inspect_tool_loop(body);
++            if (loop.action != ToolLoopAction::none) {
+                 body["messages"] = std::move(loop.messages);
+-                log::emit("chat", "Tool loop recovery replanned the current turn");
++                log::emit("chat", loop.action == ToolLoopAction::redirect
++                    ? "Tool loop recovery redirected the current turn"
++                    : "Tool loop recovery replanned the current turn");
+             }
+         }
+         const bool needs_translation = protocol == ApiProtocol::anthropic_messages ||
+@@ -326,11 +294,6 @@
+         const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = true};
+         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                                opts);
+-        if (loop.action == ToolLoopAction::stop) {
+-            log::emit("chat", "Tool loop guard stopped repeated calls with unchanged results");
+-            finish_tool_loop(res, parsed, model_id_);
+-            return;
+-        }
+         parsed.sampling.constraint =
+             grammar_.create_constraint(parsed.response_format, parsed.prefill_ids, parsed.thinking_budget_tokens);
+     } catch (const BadRequest& e) {
+diff --git a/tests/cpu/tool_loop.cpp b/tests/cpu/tool_loop.cpp
+--- a/tests/cpu/tool_loop.cpp
++++ b/tests/cpu/tool_loop.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include "serve/tool_loop.h"
+ 
+ #include "test_support.h"
+@@ -30,60 +31,143 @@
+     pair(normal, 2, R"({"y":2,"x":1})", "");
+     const auto plan = inspect_tool_loop(normal);
+     SEPPIA_TEST_CHECK(plan.action == ToolLoopAction::replan);
+-    SEPPIA_TEST_CHECK(plan.messages.size() == 7);
+-    for (std::size_t i = 0; i < 5; ++i) {
++    SEPPIA_TEST_CHECK(plan.messages.size() == normal["messages"].size());
++    for (std::size_t i = 0; i + 1 < plan.messages.size(); ++i)
+         SEPPIA_TEST_CHECK(plan.messages[i] == normal["messages"][i]);
++    SEPPIA_TEST_CHECK(plan.messages.back()["tool_call_id"] == "2");
++    SEPPIA_TEST_CHECK(plan.messages.back()["content"].get<std::string>().find("[REngine]") != std::string::npos);
++    SEPPIA_TEST_CHECK(normal["messages"].back()["content"] == "");
++    pair(normal, 3, R"({"x":1,"y":2})", "");
++    SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::none);
++    pair(normal, 4, R"({"x":1,"y":2})", "");
++    SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::redirect);
++    for (const auto* choice : {"none", "required"}) {
++        normal["tool_choice"] = choice;
++        SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::none);
+     }
+-    SEPPIA_TEST_CHECK(plan.messages[5]["tool_calls"][0]["id"] == "2");
+-    SEPPIA_TEST_CHECK(plan.messages[6]["tool_call_id"] == "2");
+-    SEPPIA_TEST_CHECK(normal["messages"].size() == 9);
+-    pair(normal, 3, R"({"x":1,"y":2})", "");
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::replan);
+-    pair(normal, 4, R"({"x":1,"y":2})", "");
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::stop);
+-    normal["tool_choice"] = "none";
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(normal).action == ToolLoopAction::none);
+ 
+-    Json alternating = request();
+-    for (int i = 0; i < 7; ++i) pair(alternating, i, i % 2 ? R"({"x":1})" : R"({"x":2})", "");
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(alternating).action == ToolLoopAction::replan);
+-    pair(alternating, 7, R"({"x":1})", "");
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(alternating).action == ToolLoopAction::stop);
++    // Replay the production ABC loop, rotations, partial cycles and long periods.
++    for (const int period : {2, 3, 4, 5, 13, 67}) {
++        auto cycle = request();
++        pair(cycle, 0, "{}", "unrelated");
++        for (int i = 1; i <= 3 * period + 1; ++i) {
++            const auto arg = std::to_string(i % period);
++            pair(cycle, i, arg.c_str(), "same");
++            const auto expected = i >= 3 * period ? ToolLoopAction::redirect :
++                                  i == 2 * period ? ToolLoopAction::replan : ToolLoopAction::none;
++            const auto outcome = inspect_tool_loop(cycle);
++            SEPPIA_TEST_CHECK(outcome.action == expected);
++            if (expected == ToolLoopAction::redirect) {
++                SEPPIA_TEST_CHECK(outcome.messages.size() == 4u + 2u * period);
++                for (std::size_t j = 0; j < 4; ++j)
++                    SEPPIA_TEST_CHECK(outcome.messages[j] == cycle["messages"][j]);
++                SEPPIA_TEST_CHECK(outcome.messages.back()["content"].get<std::string>().starts_with(
++                    "same\n\n[REngine recovery]"));
++                for (std::size_t j = 4; j < outcome.messages.size(); j += 2)
++                    SEPPIA_TEST_CHECK(outcome.messages[j]["tool_calls"][0]["id"] ==
++                                      outcome.messages[j+1]["tool_call_id"]);
++            }
++        }
++        auto changed = cycle;
++        changed["messages"].back()["content"] = "new evidence";
++        SEPPIA_TEST_CHECK(inspect_tool_loop(changed).action == ToolLoopAction::none);
++        cycle["messages"].push_back({{"role","user"},{"content","Please check again"}});
++        pair(cycle, 1000, "2", "same");
++        SEPPIA_TEST_CHECK(inspect_tool_loop(cycle).action == ToolLoopAction::none);
++    }
+ 
+-    Json useful = request();
+-    pair(useful, 1, R"({"x":1})", "before");
+-    pair(useful, 2, R"({"x":1})", "after");
+-    pair(useful, 3, R"({"x":2})", "after");
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(useful).action == ToolLoopAction::none);
+-    useful["messages"].push_back({{"role", "assistant"}, {"content", "Done"}});
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(useful).action == ToolLoopAction::none);
++    auto evidence = request();
++    for (int i = 0; i < 4; ++i) pair(evidence, i, "{}", "unchanged");
++    evidence["messages"][4]["content"] = "Unique observation";
++    const auto retry = inspect_tool_loop(evidence);
++    SEPPIA_TEST_CHECK(retry.action == ToolLoopAction::redirect);
++    SEPPIA_TEST_CHECK(retry.messages[2] == evidence["messages"][4]);
++    SEPPIA_TEST_CHECK(retry.messages[3] == evidence["messages"][5]);
++    SEPPIA_TEST_CHECK(evidence["messages"].size() == 10);
++    pair(evidence, 5, R"({"different":true})", "unchanged");
++    SEPPIA_TEST_CHECK(inspect_tool_loop(evidence).action == ToolLoopAction::none);
+ 
+     Json separated = request();
+     pair(separated, 1, R"({"x":1})", "cached");
+     pair(separated, 2, R"({"x":2})", "useful result");
+     pair(separated, 3, R"({"x":1})", "cached");
++    SEPPIA_TEST_CHECK(inspect_tool_loop(separated).action == ToolLoopAction::none);
+     separated["messages"][6]["content"] = "Keep this finding.";
+     pair(separated, 4, R"({"x":1})", "cached");
+     const auto tail = inspect_tool_loop(separated);
+     SEPPIA_TEST_CHECK(tail.action == ToolLoopAction::replan);
+-    SEPPIA_TEST_CHECK(tail.messages.size() == 9);
+-    for (std::size_t i = 0; i < 6; ++i) {
++    for (std::size_t i = 0; i + 1 < tail.messages.size(); ++i)
+         SEPPIA_TEST_CHECK(tail.messages[i] == separated["messages"][i]);
++
++    auto marked = request();
++    for (int i = 0; i < 9; ++i) {
++        const auto key = std::to_string(i % 3);
++        pair(marked, i, key.c_str(), "same");
++        marked["messages"].push_back({{"role","user"},{"name","rengine_progress"},
++            {"content",Json{{"turn","current"},{"step",i}}.dump()}});
+     }
+-    SEPPIA_TEST_CHECK(tail.messages[6] == Json({{"role", "assistant"}, {"content", "Keep this finding."}}));
+-    SEPPIA_TEST_CHECK(tail.messages[7] == separated["messages"][8]);
+-    SEPPIA_TEST_CHECK(tail.messages[8] == separated["messages"][9]);
++    const auto redirected = inspect_tool_loop(marked);
++    SEPPIA_TEST_CHECK(redirected.action == ToolLoopAction::redirect);
++    SEPPIA_TEST_CHECK(redirected.messages.back() == marked["messages"].back());
++    SEPPIA_TEST_CHECK(redirected.messages[redirected.messages.size()-2]["role"] == "tool");
++    for (const auto* boundary : {"Step: 4", "new user request", "{", R"({"turn":"changed","step":4})",
++                                 R"({"turn":"current","step":5})", R"({"turn":"current","step":1,"extra":1})"}) {
++        auto changed = marked;
++        changed["messages"][16]["content"] = boundary;
++        SEPPIA_TEST_CHECK(inspect_tool_loop(changed).action == ToolLoopAction::none);
++    }
+ 
+-    Json batched = request();
+-    Json calls = Json::array();
+-    Json results = Json::array();
++    auto batches = request();
+     for (int i = 0; i < 4; ++i) {
+-        Json single = request();
+-        pair(single, i, R"({"x":1})", "cached");
+-        calls.push_back(single["messages"][2]["tool_calls"][0]);
+-        results.push_back(single["messages"][3]);
++        auto calls = Json::array(), results = Json::array();
++        for (int j = 0; j < 4; ++j) {
++            Json single = request();
++            pair(single, 10*i + j, j == 3 ? "1" : "2", "stable");
++            calls.push_back(single["messages"][2]["tool_calls"][0]);
++            results.push_back(single["messages"][3]);
++        }
++        batches["messages"].push_back({{"role","assistant"},{"tool_calls",calls}});
++        if (i % 2) std::reverse(results.begin(), results.end());
++        for (const auto& result : results) batches["messages"].push_back(result);
++        if (!i) SEPPIA_TEST_CHECK(inspect_tool_loop(batches).action == ToolLoopAction::none);
+     }
+-    batched["messages"].push_back({{"role", "assistant"}, {"tool_calls", calls}});
+-    for (const auto& result : results) batched["messages"].push_back(result);
+-    SEPPIA_TEST_CHECK(inspect_tool_loop(batched).action == ToolLoopAction::none);
++    SEPPIA_TEST_CHECK(inspect_tool_loop(batches).action == ToolLoopAction::redirect);
++    auto malformed = batches;
++    malformed["messages"].back()["tool_call_id"] = "unknown";
++    SEPPIA_TEST_CHECK(inspect_tool_loop(malformed).action == ToolLoopAction::none);
++    batches["messages"].back()["content"] = "changed sibling";
++    SEPPIA_TEST_CHECK(inspect_tool_loop(batches).action == ToolLoopAction::none);
++    batches["messages"].erase(batches["messages"].end() - 1);
++    SEPPIA_TEST_CHECK(inspect_tool_loop(batches).action == ToolLoopAction::none);
++
++    // Two stable successes and the same failed listing with a moving clock.
++    auto listing = request();
++    for (int i = 0; i < 9; ++i) {
++        const auto index = std::to_string(i % 3);
++        auto output = i % 3 == 1 ? "lrwxrwxrwx 1 root root 12 2026-03-01 11:0" + std::to_string(i) +
++            " /sample/link -> data\r\nmissing file\r\n\r\nCommand exited with code 1" : std::string("ok");
++        pair(listing, i, index.c_str(), output.c_str());
++        listing["messages"][listing["messages"].size()-2]["tool_calls"][0]["function"]["name"] = "bash";
++    }
++    const auto recovered = inspect_tool_loop(listing);
++    SEPPIA_TEST_CHECK(recovered.action == ToolLoopAction::redirect);
++    SEPPIA_TEST_CHECK(recovered.messages[5]["content"] == listing["messages"][17]["content"]);
++    for (const auto& change : {"other", "success", "status"}) {
++        auto updated = listing;
++        auto& text = updated["messages"][17]["content"].get_ref<std::string&>();
++        if (std::string(change) == "other") text.replace(text.find("data"), 4, "next");
++        if (std::string(change) == "success") text.erase(text.find("Command exited"));
++        if (std::string(change) == "status") text.back() = '2';
++        SEPPIA_TEST_CHECK(inspect_tool_loop(updated).action == ToolLoopAction::none);
++    }
++
++    auto parts = request();
++    for (int i = 0; i < 2; ++i) {
++        pair(parts, i, "{}", "");
++        parts["messages"].back()["content"] = Json::array({{{"type","text"},{"text","stable"}}});
++    }
++    const auto hint = inspect_tool_loop(parts);
++    SEPPIA_TEST_CHECK(hint.action == ToolLoopAction::replan);
++    SEPPIA_TEST_CHECK(hint.messages.back()["content"].size() == 2);
++    SEPPIA_TEST_CHECK(hint.messages.back()["content"][0]["text"] == "stable");
+ }
+diff --git a/tests/cpu/serve_stats_http.cpp b/tests/cpu/serve_stats_http.cpp
+--- a/tests/cpu/serve_stats_http.cpp
++++ b/tests/cpu/serve_stats_http.cpp
+@@ -692,8 +692,9 @@
+                               {"bash", Json{{"command", "printf 'a\\n\\n'"}}}});
+             const auto first = rendered.find("/home");
+             SEPPIA_TEST_CHECK(first != std::string::npos);
+-            SEPPIA_TEST_CHECK(rendered.find("/home", first + 1) == std::string::npos);
+-
++            SEPPIA_TEST_CHECK(rendered.find("/home", first + 1) != std::string::npos);
++
++            SEPPIA_TEST_CHECK(rendered.find("[REngine]") != std::string::npos);
+             Json earlier = request["messages"];
+             earlier[0]["content"] = "Read the configuration first";
+             earlier[1]["tool_calls"][0]["id"] = "call_earlier";
+@@ -708,22 +709,40 @@
+             SEPPIA_TEST_CHECK(rendered.find("CONFIG_MARKER_781") != std::string::npos);
+             const auto latest = rendered.find("/home");
+             SEPPIA_TEST_CHECK(latest != std::string::npos);
+-            SEPPIA_TEST_CHECK(rendered.find("/home", latest + 1) == std::string::npos);
+-        }
+-    }
+-
+-    repeating["stream"] = false;
+-    const auto stopped = cli.Post("/v1/chat/completions", repeating.dump(), "application/json");
+-    SEPPIA_TEST_CHECK(stopped != nullptr && stopped->status == 200);
+-    const auto choice = Json::parse(stopped->body)["choices"][0];
+-    SEPPIA_TEST_EQ(choice["finish_reason"], "stop");
+-    SEPPIA_TEST_CHECK(!choice["message"].contains("tool_calls"));
+-    repeating["stream"] = true;
+-    const auto stopped_sse = cli.Post("/v1/chat/completions", repeating.dump(), "application/json");
+-    SEPPIA_TEST_CHECK(stopped_sse != nullptr && stopped_sse->status == 200);
+-    const auto sse = collect_sse(stopped_sse->body);
+-    SEPPIA_TEST_CHECK(sse.done && sse.tool_calls.empty());
+-    SEPPIA_TEST_EQ(sse.finish, "stop");
++            SEPPIA_TEST_CHECK(rendered.find("/home", latest + 1) != std::string::npos);
++        }
++    }
++
++    auto expect_redirect = [&](const Json& body) {
++        rendered.clear();
++        // check_tool_reply runs both JSON and SSE, checks arguments and requires tool_calls.
++        check_tool_reply(cli, body, "I will read and list.", "",
++                         {{"read", Json{{"filePath", "007"}, {"offset", 2}}},
++                          {"bash", Json{{"command", "printf 'a\\n\\n'"}}}});
++        SEPPIA_TEST_CHECK(rendered.find("[REngine recovery]") != std::string::npos);
++        SEPPIA_TEST_CHECK(rendered.find("<tools>") != std::string::npos);
++        SEPPIA_TEST_CHECK(rendered.find("inspect") != std::string::npos);
++    };
++    expect_redirect(repeating);
++
++    Json cycle = request;
++    auto& seq = cycle["messages"];
++    for (int i = 1; i < 9; ++i) {
++        auto assistant = history.at(1);
++        auto result = history.at(2);
++        const auto id = "cycle_" + std::to_string(i);
++        assistant["tool_calls"][0]["id"] = id;
++        result["tool_call_id"] = id;
++        if (i % 3) result["content"] = std::to_string(i % 3);
++        seq.push_back(std::move(assistant));
++        seq.push_back(std::move(result));
++    }
++    expect_redirect(cycle);
++    seq.back()["content"] = "New observation";
++    check_tool_reply(cli, cycle, "I will read and list.", "",
++                     {{"read", Json{{"filePath", "007"}, {"offset", 2}}},
++                      {"bash", Json{{"command", "printf 'a\\n\\n'"}}}});
++    SEPPIA_TEST_CHECK(rendered.find("[REngine recovery]") == std::string::npos);
+     server.stop();
+ }
+ 

@@ -13,6 +13,7 @@ if [[ -s cloud/$runtime ]]; then (cd cloud && shasum -a 256 --status -c runtime.
 state="$HOME/.local/share/rentgpu-fast"
 install -d "$state/rosetta" "$state/cloud" "$state/strata" "$HOME/.ssh"
 install -m 644 install-model.py "$state/install-model.py"
+install -m 644 cloud/glm54.py "$state/cloud/glm54.py"
 chmod 700 "$HOME/.ssh"
 install -m 644 patches/SEPPIA-LICENSE patches/SEPPIA-THIRD-PARTY-NOTICES.txt "$state/cloud/"
 for file in setup-cloud.sh prepare-cloud.sh start-cloud.sh range-download.py shard-sizes.txt runtime.sha256 runtime-context.sha256 runtime-sm86.sha256 runtime-compat.sh; do

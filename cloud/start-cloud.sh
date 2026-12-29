@@ -2,6 +2,63 @@
 set -Eeuo pipefail
 cd -- "$(dirname -- "$0")"
 root=$PWD
+host_memory() {
+    python3 - "$1" /proc/meminfo /proc/self/cgroup /sys/fs/cgroup <<'PYTHON'
+from pathlib import Path
+import sys
+
+gib = 1024 ** 3
+probe = sys.argv[1] == "available"
+meminfo, membership, root = map(Path, sys.argv[2:])
+try:
+    available = next(int(line.split()[1]) * 1024 for line in meminfo.read_text().splitlines()
+                     if line.startswith("MemAvailable:"))
+    for line in membership.read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if not controllers:
+            base, limit, usage = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):
+            base, limit, usage = root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"
+        else:
+            continue
+        # A container can expose the mount root or a nested service limit.
+        directory = base
+        for component in ("", *Path(path).parts[1:]):
+            if component == "..":
+                continue
+            directory /= component
+            if not (directory / limit).exists():
+                continue
+            value = (directory / limit).read_text().strip()
+            if value != "max":
+                used = int((directory / usage).read_text())
+                # The live probe can count reclaimable page cache. Keep the
+                # initial KV reservation conservative, especially on tmpfs.
+                if probe:
+                    stat = directory / "memory.stat"
+                    if stat.is_file():
+                        counters = dict(row.split() for row in stat.read_text().splitlines())
+                        key = "inactive_file" if not controllers else "total_inactive_file"
+                        used -= min(used, max(0, int(counters.get(key, 0))))
+                available = min(available, int(value) - used)
+except (OSError, ValueError, IndexError, StopIteration):
+    sys.exit(1)
+if probe:
+    print(max(0, available) // (1024 ** 2))
+    sys.exit(0)
+# Keep half of available RAM for the engine and a spare GiB on tmpfs.
+shm = int(sys.argv[1]) * 1024
+budget = min(16, shm // gib - 1, available // (2 * gib))
+if budget < 4:
+    sys.exit(1)
+print(budget)
+PYTHON
+}
+# Read-only probe over the existing SSH control connection, even while serve.lock is held.
+if [[ ${1:-} == --available-mib ]]; then
+    host_memory available
+    exit
+fi
 port=${1:-8098}
 context=${2:-204800}
 drafting=${3:-dflash2}
@@ -30,60 +87,30 @@ log="$root/logs/serve.log"
 umask 077
 unset ASTRA_CACHE_DIR
 kv=(--kv-disk off)
-cache_budget_gib() {
-    python3 - "$1" /proc/meminfo /proc/self/cgroup /sys/fs/cgroup <<'PYTHON'
-from pathlib import Path
-import sys
-
-gib = 1024 ** 3
-shm = int(sys.argv[1]) * 1024
-meminfo, membership, root = map(Path, sys.argv[2:])
-try:
-    available = next(int(line.split()[1]) * 1024 for line in meminfo.read_text().splitlines()
-                     if line.startswith("MemAvailable:"))
-    for line in membership.read_text().splitlines():
-        _, controllers, path = line.split(":", 2)
-        if not controllers:
-            base, limit, usage = root, "memory.max", "memory.current"
-        elif "memory" in controllers.split(","):
-            base, limit, usage = root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"
-        else:
-            continue
-        # A container can expose the mount root or a nested service limit.
-        directory = base
-        for component in ("", *Path(path).parts[1:]):
-            if component == "..":
-                continue
-            directory /= component
-            if not (directory / limit).exists():
-                continue
-            value = (directory / limit).read_text().strip()
-            if value != "max":
-                available = min(available, int(value) - int((directory / usage).read_text()))
-except (OSError, ValueError, IndexError, StopIteration):
-    sys.exit(1)
-# Keep half of available RAM for the engine and a spare GiB on tmpfs.
-budget = min(16, shm // gib - 1, available // (2 * gib))
-if budget < 4:
-    sys.exit(1)
-print(budget)
-PYTHON
-}
 if grep -qx astra-s4 .ready; then
     # Keep snapshots in a private tmpfs directory, never in the rented volume.
     # Containers often have a 64 MiB /dev/shm. Leave headroom for staging.
     free_kib=$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || true)
     if [[ $(stat -f -c %T /dev/shm 2>/dev/null || true) == tmpfs &&
           "$free_kib" =~ ^[0-9]+$ && "$free_kib" -ge 5242880 ]] &&
-          budget=$(cache_budget_gib "$free_kib") && cache=$(mktemp -d /dev/shm/astra-kv.XXXXXXXX); then
+          budget=$(host_memory "$free_kib") && cache=$(mktemp -d /dev/shm/astra-kv.XXXXXXXX); then
         kv=(--kv-host-budget off --kv-disk "$cache" --kv-disk-budget "${budget}gb")
         export ASTRA_CACHE_DIR="$cache"
         printf 'Astra S4: tmpfs KV budget %s GiB\n' "$budget" >> "$log"
     else
         printf 'Astra S4: using automatic host KV parking (limited shared memory)\n' >> "$log"
     fi
-    # The 1M profile relies on incremental mapping to fit 24 GiB.
-    if (( context <= 409600 )); then kv+=(--no-kv-grow); fi
+    # 400K peaked at 20.82 GiB in the Vast matrix. Allow room for staging.
+    # 1M already relies on incremental mapping even on an idle 24 GiB card.
+    if (( context <= 409600 )); then
+        free_mib=$(timeout 3 nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0 2>/dev/null || true)
+        if [[ "$free_mib" =~ ^[0-9]{1,6}$ ]] && (( 10#$free_mib < 22 * 1024 )); then
+            kv+=(--kv-grow on)
+            printf 'Astra S4: incremental KV mapping, %s MiB VRAM free\n' "$free_mib" >> "$log"
+        else
+            kv+=(--no-kv-grow)
+        fi
+    fi
 fi
 nohup bash -c '
     cleanup() {

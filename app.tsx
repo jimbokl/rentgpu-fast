@@ -1,3 +1,4 @@
+import { GlmPanel } from "./glm-panel";
 import { useEffect, useState } from "react";
 import { definePluginApp, experimental_Icon as Icon, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
@@ -276,6 +277,7 @@ function useRentalStatus() {
 }
 
 function SlotPanel({ compact = false }: { compact?: boolean }) {
+  const [glmActive, setGlmActive] = useState(false);
   const { rpc, status, setStatus } = useRentalStatus();
   const [now, setNow] = useState(Date.now);
   const [secret, setSecret] = useState("");
@@ -396,7 +398,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const button = "rentgpu-button";
   const control = "rentgpu-input";
   const needsToken = status && (!status.configured || status.invalidToken);
-  const canStart = Boolean(status?.configured && !status.invalidToken && status.phase === "off");
+  const canStart = Boolean(!glmActive && status?.configured && !status.invalidToken && status.phase === "off");
   const canQuote = status?.phase === "off";
   const contextFits = !status || supportsContext(status.engine ?? engine, status.generation.context);
   const gpuFits = !status || supportsGpu(status.engine ?? engine, status.gpuModel);
@@ -412,7 +414,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
   const preparing = status?.phase === "starting" || status?.phase === "restoring" || status?.phase === "loading";
   const progressLabel = status?.download == null ? "Подготовка сервера" : "Загрузка весов";
   const panelMessage = preparing && status?.download == null ? null : status?.message;
-  const headline = busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : live?.panel ?? (status ? descriptions[status.phase] : "Проверяем аренду");
+  const headline = glmActive ? "GLM-5.4 · Тераферма" : busy === "start" ? "Отправляем запрос на запуск" : busy === "stop" ? "Отправляем запрос на остановку" : status?.phase === "off" && status?.lastStop === "idle" ? "Остановлен после 10 минут простоя" : status?.phase === "stopping" && !status.saving ? "Провайдер останавливает сервер" : live?.panel ?? (status ? descriptions[status.phase] : "Проверяем аренду");
   return <section className={`rentgpu-panel${compact ? " rentgpu-panel--compact" : ""}`}>
     <header className="rentgpu-heading">
       <h1>RentGPU Fast</h1>
@@ -426,7 +428,10 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         ].filter(Boolean).join(" / ")}
         <span className="rentgpu-activity-timer" aria-label="Время с начала самого раннего открытого запроса">{countdown(now, requests.oldestRequestAt)}</span>
       </p>}
+      {status?.ready && requests?.memoryMode === "pause" && <p role="status">Мало ОЗУ на сервере. Новые запросы ждут освобождения памяти до 25 секунд.</p>}
+      {status?.ready && requests?.memoryMode === "serial" && <p role="status">Мало ОЗУ на сервере. Новые запросы выполняются по одному.</p>}
     </header>
+    <GlmPanel activity={setGlmActive} blocked={status?.phase !== "off"}/>
     {status?.configured && !status.invalidToken && <section aria-label="Состояние аренды" className="rentgpu-overview">
       <div className="rentgpu-overview-tools">
         <button type="button" className="rentgpu-refresh" aria-label="Обновить баланс" title="Обновить баланс" disabled={Boolean(busy)} onClick={() => void act("refresh_balance")}>
@@ -683,6 +688,7 @@ function SlotPanel({ compact = false }: { compact?: boolean }) {
         <div><dt className="text-muted-foreground">Завершённые запросы</dt><dd className="font-mono tabular-nums">{tokens.format(inference?.requests ?? 0)}{inference?.failed ? ` · ${tokens.format(inference.failed)} ошибок` : ""}</dd></div>
         <div><dt className="text-muted-foreground">Вход / выход, токенов</dt><dd className="font-mono tabular-nums">{inference?.reported ? `${tokens.format(inference.inputTokens)} / ${tokens.format(inference.outputTokens)}` : "—"}</dd></div>
         {inference?.lastUsage && status?.engine && <div><dt className="text-muted-foreground">Вход последнего запроса</dt><dd className="font-mono tabular-nums">{tokens.format(inference.lastUsage.inputTokens)} / {tokens.format(status.generation.context)}</dd></div>}
+        {requests?.availableMiB != null && <div><dt className="text-muted-foreground">Доступно ОЗУ на сервере</dt><dd className="font-mono tabular-nums">{money.format(requests.availableMiB / 1024)} ГиБ</dd></div>}
         {gpu?.powerW != null && <div><dt className="text-muted-foreground">Мощность GPU</dt><dd className="font-mono tabular-nums">{money.format(gpu.powerW)} Вт</dd></div>}
         {gpu?.usedMiB != null && gpu.totalMiB != null && <div><dt className="text-muted-foreground">Видеопамять</dt><dd className="font-mono tabular-nums">{money.format(gpu.usedMiB / 1024)} / {money.format(gpu.totalMiB / 1024)} ГиБ</dd></div>}
         {gpu?.utilization != null && <div><dt className="text-muted-foreground">Загрузка GPU</dt><dd className="font-mono tabular-nums">{tokens.format(gpu.utilization)}%</dd></div>}

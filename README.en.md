@@ -34,6 +34,12 @@ Within this range the plugin prioritizes VRAM capacity, favors reliability of at
 
 Cloud Seppia S4 now budgets 4–16 GiB for KV snapshots in tmpfs, leaving at least 1 GiB in `/dev/shm` and half the available RAM after accounting for cgroup limits. If memory is tight or unavailable to inspect, the engine manages host parking automatically. Context length is independent of this budget.
 
+S4 uses incremental KV allocation for windows up to 400K when startup VRAM headroom is below 22 GiB. Without telemetry it keeps the fixed allocation. The 1M profile always grows KV on demand.
+
+The Seppia queue admits one request at a time below 2 GiB of available host RAM, accounting for container limits. Below 1 GiB it pauses admissions for up to 25 seconds. Persistent pressure returns HTTP 503 with `memory_pressure` and `Retry-After: 8`. Active responses continue. At 3 GiB or after 25 seconds without fresh telemetry, the selected concurrency limit applies again.
+
+For Seppia Chat Completions the proxy retries a confirmed queue rejection once when the server asks it to wait 1–3 seconds. It never retries a reported GPU fault or a partial stream. A streaming request times out after 120 seconds without traffic, including SSE keep-alives. An oversized prompt returns `context_length_exceeded` with the exact input and window sizes. History is preserved.
+
 Enable **Уведомления о скидках** in RentGPU Fast for a check every hour on the bb server. Run `bb tera-qwen-slot alerts --json` to see the last check. The hourly GPU thresholds are 30 RUB for RTX 3090, 45 for RTX 4090 and 70 for RTX 5090, excluding disk. The second price includes disk and one download for the saved plan. Unsupported cards are priced for Strata. The watch groups matches, ignores catalog outages and never starts rentals. It defaults to off on a new installation.
 
 **Когда дешевле арендовать** and `bb tera-qwen-slot prices --json` use the plugin's SQLite database. Hourly snapshots include all eligible rates regardless of alert thresholds. The report reprices them for the current plan and exchange rate, then compares median cheapest sessions by hour and weekday in Kaliningrad over 56 days. Manual scans and imported lows are kept out of these medians. Empty catalogs count toward availability and failed requests are reported separately.

@@ -28,7 +28,14 @@ export type Inference = z.infer<typeof inferenceSchema>;
 export const emptyInference: Inference = { requests: 0, failed: 0, reported: 0, inputTokens: 0, outputTokens: 0, lastUsage: null };
 export const requestActivitySchema = z.object({
   queued: count, streaming: count, paused: count, oldestRequestAt: z.number().nonnegative().nullable(),
+  availableMiB: count.optional(), memoryMode: z.enum(["normal", "serial", "pause"]).optional(),
 });
+
+// The probe is optional on older rentals. Never interpret a missing line as zero.
+export function readHostMemory(stdout: string): number | undefined {
+  const value = /^available_mib=([0-9]{1,10})$/m.exec(stdout);
+  return value ? Number(value[1]) : undefined;
+}
 
 export function usageReader(stream: boolean, onOutput?: () => void) {
   const decoder = new StringDecoder("utf8");

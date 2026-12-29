@@ -8,7 +8,8 @@ const execFile = () => { throw new Error("Use the mock promises implementation")
 execFile[Symbol.for("nodejs.util.promisify.custom")] = async (command, args) => {
   state.commands.push([command, ...args]);
   const remote = args.at(-1);
-  return { stdout: remote.includes("setup.failed") ? state.setupStage : remote.startsWith("nvidia-smi") ? "190, 12345, 24564, 87, 54\n" : "", stderr: "" };
+  const stats = "190, 12345, 24564, 87, 54\n" + (remote.includes("--available-mib") ? "available_mib=1472\n" : "");
+  return { stdout: remote.includes("setup.failed") ? state.setupStage : remote.startsWith("nvidia-smi") ? stats : "", stderr: "" };
 };
 mock.module("node:child_process", { namedExports: { execFile, spawn: () => ({ on() {}, unref() {}, kill() {} }) } });
 const sshKey = "ssh-ed25519 AAAARentgpuFastFixture key";
@@ -21,6 +22,7 @@ mock.module(new URL("../model-proxy.ts", import.meta.url), {
   namedExports: { modelPort: 18098, tunnelPort: 18198, modelProxy: () => ({
     llamaMetrics: () => null, listen: async () => {}, close() {}, allow(value) { state.accepting = value; }, setUnavailable() {},
     setAgentLimit(value) { state.agentLimit = value; },
+    sampleMemory(value) { state.availableMiB = value; },
     setGeneration(value) { state.generation = value; }, setInference(value) { state.inference = value; }, inference() { return state.inference; },
     arm() { state.lastActivity ??= Date.now(); }, reset() { state.lastActivity = null; },
     activity() { return { active: state.active, queued: 0, streaming: 0, paused: 0, oldestRequestAt: null, lastActivity: state.lastActivity }; },
@@ -1001,6 +1003,8 @@ test("saves the agent limit while a 400K Seppia rental is active", async t => {
   await tick();
   await tick();
   assert.equal(actions.status().phase, "ready");
+  assert.equal(state.availableMiB, 1472);
+  assert.equal(actions.status().gpu.temperature, 54);
   state.active = 2;
   const rental = memory.get("managed-rental");
   const status = await actions.set_agent_limit(1);

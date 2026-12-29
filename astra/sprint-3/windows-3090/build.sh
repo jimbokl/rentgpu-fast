@@ -13,7 +13,8 @@ mkdir -p "$cache"
 cd "$cache"
 cache=$PWD
 patches=("$root/patches/seppia-cuda128-build.patch" "$root/patches/seppia-bb.patch"
-         "$root/patches/seppia-context-integrity.patch" "$here/seppia-budget.patch")
+         "$root/patches/seppia-context-integrity.patch" "$here/seppia-budget.patch"
+         "$root/patches/seppia-loop-guard.patch")
 if [[ ! -s "$ref.tar.gz" ]]; then
     curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
         "https://codeload.github.com/timoncool/seppia/tar.gz/$ref" -o "$ref.tar.gz.part"
